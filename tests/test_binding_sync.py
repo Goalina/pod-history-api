@@ -290,6 +290,26 @@ def test_binding_created_at_normalized():
     print("PASS: created_at 写入时归一化（Z → isoformat）")
 
 
+def test_upsert_sql_shape():
+    # 两轮 review 都抓的是"形状类"盲区（IN 参数、批间互斥）——这条把
+    # _UPSERT_SQL 的列数 / VALUES 占位符数 / _flush_buffer 元组项数
+    # 三者一致性固化成断言，防以后加列时只改两处漏一处。
+    ns = _load_server_ns()
+    import re
+    m = re.search(
+        r"_UPSERT_SQL = \"\"\".*?INSERT INTO pod_history\s*\((.*?)\)\s*VALUES\s*\((.*?)\)",
+        open(_SERVER_PY, encoding="utf-8").read(), re.S)
+    cols = [c.strip() for c in m.group(1).replace("\n", " ").split(",")]
+    placeholders = m.group(2).count("%s")
+    src = open(_SERVER_PY, encoding="utf-8").read()
+    flush = src[src.index("def _flush_buffer"):src.index("def _flush_loop")]
+    tuple_items = flush.count("r.get(")
+    assert len(cols) == placeholders == tuple_items, \
+        f"UPSERT 形状不一致: cols={len(cols)} placeholders={placeholders} flush={tuple_items}"
+    assert cols[-1] == "_updated_at" and "_pod_created" in cols
+    print(f"PASS: _UPSERT_SQL 形状一致（{len(cols)} 列 / 占位符 / flush 元组）")
+
+
 if __name__ == "__main__":
     test_binding_to_record()
     test_runner_join_key()
@@ -298,4 +318,5 @@ if __name__ == "__main__":
     test_fetch_bindings_param_shape()
     test_fetch_bindings_batches()
     test_binding_created_at_normalized()
+    test_upsert_sql_shape()
     print("\n全部测试通过")
