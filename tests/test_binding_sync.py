@@ -1,0 +1,226 @@
+# ResourceBinding 排队时间线（arc-fed hold 段采集）的单元测试。
+#
+# 与 test_er_enrich.py 同一做法：把 server.py exec 到独立命名空间（注释掉
+# 模块级 _init_db），只测纯逻辑 + fake 客户端/DB，不依赖真实 K8s / Postgres。
+#
+# 运行：
+#     python3 tests/test_binding_sync.py      # 直接跑，全绿打印 OK
+#     pytest tests/test_binding_sync.py
+#
+# 覆盖：
+# 1. _binding_to_record：schedulerName 过滤、注解提取、clusters 提取、缺字段拒绝
+# 2. _runner_join_key：-workflow 剥后缀、runner pod 精确匹配、缺 ns 拒绝
+# 3. _attach_from_bindings：字段附加、时长计算、直连记录不受影响、坏时间戳跳过
+# 4. _sync_resource_bindings：LIST → UPSERT、k8s 失败不抛出
+import os
+
+os.environ.setdefault("MODE", "api")
+os.environ.setdefault("DATABASE_URL", "postgresql://unused@localhost/unused")
+
+_SERVER_PY = os.path.join(os.path.dirname(__file__), "..", "server.py")
+
+
+def _load_server_ns():
+    src = open(_SERVER_PY, encoding="utf-8").read()
+    src = src.replace("\n_init_db()\n", "\n# _init_db()  # neutralized for test\n")
+    ns = {"__name__": "server_under_test"}
+    exec(compile(src, "server.py", "exec"), ns)  # noqa: S102
+    return ns
+
+
+class FakeCur:
+    def __init__(self):
+        self.executed = []
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+        return self
+
+    def fetchall(self):
+        return []
+
+    def executemany(self, sql, params):
+        self.executed.append((sql, params))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class FakeConn:
+    def __init__(self):
+        self.cur = FakeCur()
+        self.committed = False
+
+    def cursor(self):
+        return self.cur
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        pass
+
+
+def _rb(uid="rb-1", ns="arc-runners", runner="runner-abc", scheduler="arc-dispatcher",
+        queued="2026-12-03T02:00:00Z", grant="2026-12-03T02:18:40Z",
+        clusters=None, created="2026-12-03T01:59:50Z"):
+    return {
+        "metadata": {
+            "uid": uid, "namespace": ns, "name": f"pod-{runner}",
+            "creationTimestamp": created,
+            "annotations": {
+                "ascend-ci.com/queued-since": queued,
+                "ascend-ci.com/grant-opened-at": grant,
+            },
+        },
+        "spec": {
+            "schedulerName": scheduler,
+            "resource": {"kind": "Pod", "name": runner, "namespace": ns},
+            "clusters": clusters if clusters is not None else [{"name": "gy-004"}],
+        },
+    }
+
+
+def test_binding_to_record():
+    ns = _load_server_ns()
+    rec = ns["_binding_to_record"](_rb())
+    assert rec["env_id"] == "rb-1"
+    assert rec["namespace"] == "arc-runners"
+    assert rec["runner_name"] == "runner-abc"
+    assert rec["queued_since"] == "2026-12-03T02:00:00Z"
+    assert rec["released_at"] == "2026-12-03T02:18:40Z"
+    assert rec["released_cluster"] == "gy-004"
+    assert rec["created_at"] == "2026-12-03T01:59:50Z"
+
+    # 非 arc-dispatcher 的 binding 不采集
+    assert ns["_binding_to_record"](_rb(scheduler="karmada-scheduler")) is None
+    # released 但 clusters 为空（break-glass 等场景）：released_cluster 空，其余保留
+    rec2 = ns["_binding_to_record"](_rb(clusters=[]))
+    assert rec2["released_cluster"] == "" and rec2["released_at"] != ""
+    # 缺 uid / runner 名 → None
+    assert ns["_binding_to_record"](_rb(uid="")) is None
+    assert ns["_binding_to_record"](_rb(runner="")) is None
+    print("PASS: _binding_to_record 提取与过滤")
+
+
+def test_runner_join_key():
+    ns = _load_server_ns()
+    wf = {"name": "runner-abc-workflow", "_namespace": "arc-runners"}
+    runner = {"name": "runner-abc", "_namespace": "arc-runners"}
+    assert ns["_runner_join_key"](wf) == ("arc-runners", "runner-abc")
+    assert ns["_runner_join_key"](runner) == ("arc-runners", "runner-abc")
+    # 缺 ns / 缺 name
+    assert ns["_runner_join_key"]({"name": "x"}) is None
+    assert ns["_runner_join_key"]({"_namespace": "arc-runners"}) is None
+    print("PASS: _runner_join_key 键提取")
+
+
+def test_attach_from_bindings():
+    ns = _load_server_ns()
+    bindings = {
+        ("arc-runners", "runner-abc"): {
+            "queued_since": "2026-12-03T02:00:00Z",
+            "released_at": "2026-12-03T02:18:40Z",
+            "released_cluster": "gy-004",
+        },
+    }
+    recs = [
+        # workflow pod：完整时间轴（pod 创建 02:19:00，容器运行 02:21:10）
+        {
+            "name": "runner-abc-workflow", "_namespace": "arc-runners",
+            "created_at": "2026-12-03T02:21:10Z",
+            "_pod_created": "2026-12-03T02:19:00Z",
+            "wait_duration": "2m10s",
+        },
+        # 直连记录（无 binding）：不应被附加任何 fed_ 字段
+        {"name": "runner-xyz-workflow", "_namespace": "arc-runners",
+         "created_at": "2026-12-03T02:05:00Z"},
+    ]
+    ns["_attach_from_bindings"](recs, bindings)
+
+    r = recs[0]
+    assert r["fed_queue_since"] == "2026-12-03T02:00:00Z"
+    assert r["fed_released_at"] == "2026-12-03T02:18:40Z"
+    assert r["fed_released_cluster"] == "gy-004"
+    assert r["fed_hold_duration"] == "18m40s"        # queued → released
+    assert r["fed_propagation_duration"] == "20s"    # released → pod 创建
+    assert r["fed_total_queue_duration"] == "21m10s" # queued → 容器运行
+
+    d = recs[1]
+    assert not any(k.startswith("fed_") for k in d)
+    print("PASS: _attach_from_bindings 时间轴拼接与直连隔离")
+
+    # 仍在排队（released_at 空）+ Pending pod（created_at 空）：只附基础字段
+    recs2 = [{"name": "runner-abc-workflow", "_namespace": "arc-runners"}]
+    ns["_attach_from_bindings"](
+        recs2, {("arc-runners", "runner-abc"): {
+            "queued_since": "2026-12-03T02:00:00Z", "released_at": "",
+            "released_cluster": ""}}),
+    r2 = recs2[0]
+    assert r2["fed_queue_since"] == "2026-12-03T02:00:00Z"
+    assert "fed_hold_duration" not in r2
+    assert "fed_total_queue_duration" not in r2
+
+    # 坏时间戳：跳过时长计算，不抛异常
+    recs3 = [{"name": "runner-abc-workflow", "_namespace": "arc-runners",
+              "created_at": "not-a-time"}]
+    ns["_attach_from_bindings"](
+        recs3, {("arc-runners", "runner-abc"): {
+            "queued_since": "bad", "released_at": "2026-12-03T02:18:40Z",
+            "released_cluster": "gy-004"}})
+    assert "fed_hold_duration" not in recs3[0]
+    print("PASS: 排队中/坏时间戳的降级行为")
+
+
+def test_sync_resource_bindings():
+    ns = _load_server_ns()
+
+    class FakeCustom:
+        def __init__(self, items=None, raise_on_list=False):
+            self.items = items or []
+            self.raise_on_list = raise_on_list
+
+        def list_cluster_custom_object(self, group, version, plural):
+            if self.raise_on_list:
+                raise RuntimeError("cp unreachable")
+            return {"items": self.items}
+
+    # 正常路径：两条 arc-fed binding + 一条原生 binding → 只 UPSERT 两条
+    ns["_k8s_custom"] = FakeCustom(items=[
+        _rb(uid="rb-1", runner="runner-abc"),
+        _rb(uid="rb-2", runner="runner-def"),
+        _rb(uid="rb-3", runner="runner-native", scheduler="karmada-scheduler"),
+    ])
+    conn = FakeConn()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+    ns["_sync_resource_bindings"]()
+    assert len(conn.cur.executed) == 1
+    sql, params = conn.cur.executed[0]
+    assert "binding_history" in sql and "ON CONFLICT" in sql
+    assert len(params) == 2 and params[0][0] == "rb-1"
+    assert conn.committed
+    print("PASS: _sync_resource_bindings LIST → UPSERT（含 scheduler 过滤）")
+
+    # k8s 失败：只告警不抛出（不拖垮同进程的 ER 补写）
+    ns["_k8s_custom"] = FakeCustom(raise_on_list=True)
+    ns["_sync_resource_bindings"]()  # 不应抛异常
+
+    # 空结果：不碰 DB
+    ns["_k8s_custom"] = FakeCustom(items=[])
+    conn2 = FakeConn()
+    ns["_get_conn"] = lambda: conn2
+    ns["_sync_resource_bindings"]()
+    assert conn2.cur.executed == []
+    print("PASS: 失败与空结果的降级行为")
+
+
+if __name__ == "__main__":
+    test_binding_to_record()
+    test_runner_join_key()
+    test_attach_from_bindings()
+    test_sync_resource_bindings()
+    print("\n全部测试通过")

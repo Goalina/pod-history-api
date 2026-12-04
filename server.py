@@ -48,6 +48,17 @@ RUNNER_SYNC_INTERVAL = int(os.environ.get("RUNNER_SYNC_INTERVAL", "30"))
 # Pod UID 不同）。
 ER_CROSS_ENRICH_ONLY = os.environ.get("ER_CROSS_ENRICH_ONLY", "").strip().lower() not in ("", "0", "false", "no", "off")
 
+# ── arc-fed 排队时间线（ResourceBinding 采集，Karmada CP 面）────────────────
+# arc-fedsched 把资源不足的 binding 锁在 CP 面（held），此时任何成员集群都没有
+# Pod，wait_duration 只能覆盖"释放后"的段。binding 上的注解提供排队段：
+#   ascend-ci.com/queued-since   首次被观察到 held 的时刻（dispatcher 写一次）
+#   ascend-ci.com/grant-opened-at 释放到集群的时刻
+# 采集与 ER 同步同构：周期 LIST（时间戳在注解里是权威的，不需要 watch）。
+BINDING_SYNC_INTERVAL = int(os.environ.get("BINDING_SYNC_INTERVAL", "60"))
+ARC_FED_SCHEDULER_NAME = os.environ.get("ARC_FED_SCHEDULER_NAME", "arc-dispatcher")
+ANN_QUEUED_SINCE   = "ascend-ci.com/queued-since"
+ANN_GRANT_OPENED_AT = "ascend-ci.com/grant-opened-at"
+
 # 集群卡数快照：采集/对齐粒度（秒），默认 5 分钟；snapshot_time 对齐到其整数倍
 CAPACITY_INTERVAL = int(os.environ.get("CAPACITY_INTERVAL", "300"))
 _CAPACITY_BUCKET  = CAPACITY_INTERVAL
@@ -410,6 +421,9 @@ _MIGRATE_SQL = [
     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_kind TEXT DEFAULT ''",
     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_tokens TEXT DEFAULT ''",
     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_run_id TEXT DEFAULT ''",
+    # Pod 的 metadata.creationTimestamp（created_at 存的是 status.startTime）：
+    # 配合 binding_history.released_at 计算 Karmada Work 传播延迟
+    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _pod_created TEXT DEFAULT ''",
 ]
 
 # 拿不到迁移锁时用它校验 schema 是否已由其它副本迁移完成，避免带缺列对外服务
@@ -418,7 +432,7 @@ _REQUIRED_COLUMNS = {
     "ttl_seconds", "duration", "wait_duration", "groups", "extend_env_comments",
     "resource_summary", "node_ip", "npu_list", "source", "_namespace", "_node",
     "_image", "_exit_code", "_worker_kind", "_worker_tokens", "_worker_run_id",
-    "_updated_at",
+    "_pod_created", "_updated_at",
 }
 
 # ── 集群卡数快照（一集群一行 / 每 CAPACITY_INTERVAL 秒）──────────────────
@@ -443,6 +457,51 @@ _CAPACITY_INDEXES_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_cap_cluster ON cluster_card_snapshot(cluster)",
 ]
 
+# ── arc-fed 排队时间线（binding_history）──────────────────────────────────
+# 独立表而非补写进 pod_history：held 期间 Pod 记录还不存在（补写落不了库）；
+# binding 与 pod 时序错开（binding 先出现），查询时 join 才稳；顺带得到
+# "当前排队中" 的实时视图（released_at 为空的行即当前队列）。
+# 主键 = binding UID，与 pod_history 的 env_id（Pod UID）语义隔离。
+_BINDING_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS binding_history (
+        env_id           TEXT PRIMARY KEY,   -- ResourceBinding UID
+        namespace        TEXT NOT NULL,
+        runner_name      TEXT NOT NULL,      -- spec.resource.name，与 pod 记录的 join 键
+        cluster          TEXT NOT NULL DEFAULT '',  -- CP 标识（karmada-cp）
+        queued_since     TEXT DEFAULT '',    -- 注解 ascend-ci.com/queued-since
+        released_at      TEXT DEFAULT '',    -- 注解 ascend-ci.com/grant-opened-at
+        released_cluster TEXT DEFAULT '',    -- spec.clusters[0]
+        created_at       TEXT DEFAULT '',    -- binding creationTimestamp
+        first_seen       TEXT NOT NULL,      -- 采集器首见时刻（识别 dispatcher 停机漏记）
+        _updated_at      TEXT NOT NULL
+    )
+"""
+
+_BINDING_INDEXES_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_binding_runner ON binding_history(namespace, runner_name)",
+    "CREATE INDEX IF NOT EXISTS idx_binding_queued ON binding_history(queued_since)",
+    "CREATE INDEX IF NOT EXISTS idx_binding_cluster ON binding_history(cluster)",
+]
+
+# first_seen 只在 INSERT 时写入：ON CONFLICT 保留原值（与 queued-since "写一次"
+# 的语义对齐，重启不会把首见时间刷成最新）。
+_BINDING_UPSERT_SQL = """
+    INSERT INTO binding_history
+        (env_id, namespace, runner_name, cluster, queued_since, released_at,
+         released_cluster, created_at, first_seen, _updated_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (env_id) DO UPDATE SET
+        namespace = EXCLUDED.namespace,
+        runner_name = EXCLUDED.runner_name,
+        cluster = EXCLUDED.cluster,
+        queued_since = EXCLUDED.queued_since,
+        released_at = EXCLUDED.released_at,
+        released_cluster = EXCLUDED.released_cluster,
+        created_at = EXCLUDED.created_at,
+        first_seen = binding_history.first_seen,
+        _updated_at = EXCLUDED._updated_at
+"""
+
 _CAPACITY_UPSERT_SQL = """
     INSERT INTO cluster_card_snapshot
         (cluster, snapshot_time, total_cards, used_cards, node_count, nodes, status, error, _updated_at)
@@ -462,8 +521,8 @@ _UPSERT_SQL = """
         (env_id, name, cluster, status, created_at, expires_at, ttl_seconds, duration,
          wait_duration, groups, extend_env_comments, resource_summary,
          node_ip, npu_list, source, _namespace, _node, _image, _exit_code,
-         _worker_kind, _worker_tokens, _worker_run_id, _updated_at)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+         _worker_kind, _worker_tokens, _worker_run_id, _pod_created, _updated_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (env_id) DO UPDATE SET
         name = EXCLUDED.name,
         cluster = EXCLUDED.cluster,
@@ -489,6 +548,7 @@ _UPSERT_SQL = """
         _worker_kind = EXCLUDED._worker_kind,
         _worker_tokens = EXCLUDED._worker_tokens,
         _worker_run_id = EXCLUDED._worker_run_id,
+        _pod_created = EXCLUDED._pod_created,
         _updated_at = EXCLUDED._updated_at
 """
 
@@ -625,6 +685,11 @@ def _init_db():
                     cap_cur.execute(_CAPACITY_TABLE_SQL)
                     for sql in _CAPACITY_INDEXES_SQL:
                         cap_cur.execute(sql)
+                # arc-fed 排队时间线表（新表，同上）
+                with mig.cursor() as bind_cur:
+                    bind_cur.execute(_BINDING_TABLE_SQL)
+                    for sql in _BINDING_INDEXES_SQL:
+                        bind_cur.execute(sql)
             finally:
                 with mig.cursor() as unlock:
                     unlock.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK_KEY,))
@@ -747,6 +812,7 @@ def _flush_buffer():
                     r.get("_worker_kind", ""),
                     r.get("_worker_tokens", ""),
                     r.get("_worker_run_id", ""),
+                    r.get("_pod_created", ""),
                     now_utc().isoformat(),
                 ) for r in records
             ])
@@ -1099,6 +1165,7 @@ def _extract_record(pod) -> dict | None:
         "_worker_kind":        worker_kind,
         "_worker_tokens":      worker_tokens,
         "_worker_run_id":      worker_run_id,
+        "_pod_created":        creation_ts.isoformat() if creation_ts else "",
     }
 
 
@@ -1414,11 +1481,17 @@ def _cleanup_old_history():
                 (cutoff.isoformat(),),
             )
             deleted_cap = cur.rowcount
+            cur.execute(
+                "DELETE FROM binding_history WHERE created_at < %s",
+                (cutoff.isoformat(),),
+            )
+            deleted_bind = cur.rowcount
         conn.commit()
-        if deleted or deleted_cap:
+        if deleted or deleted_cap or deleted_bind:
             log.info(
                 f"清理历史: pod_history {deleted} 条, "
-                f"cluster_card_snapshot {deleted_cap} 条（{cutoff.isoformat()} 之前）"
+                f"cluster_card_snapshot {deleted_cap} 条, "
+                f"binding_history {deleted_bind} 条（{cutoff.isoformat()} 之前）"
             )
     except Exception as e:
         log.error(f"清理历史失败: {e}")
@@ -2093,6 +2166,101 @@ def _runner_sync_loop():
 
 
 # ──────────────────────────────────────────────────────────
+# arc-fed 排队时间线：ResourceBinding 同步（Karmada CP 面）
+# ──────────────────────────────────────────────────────────
+
+def _binding_to_record(rb: dict) -> dict | None:
+    """从 ResourceBinding 提取排队时间线字段。
+
+    只处理 arc-fedsched 管的 binding（spec.schedulerName 过滤）：Karmada 原生
+    调度的 binding 没有排队语义。时间戳取注解（dispatcher 时钟权威），
+    不用采集时刻。
+    """
+    meta = rb.get("metadata", {})
+    spec = rb.get("spec", {})
+    if spec.get("schedulerName") != ARC_FED_SCHEDULER_NAME:
+        return None
+    uid = meta.get("uid", "")
+    ns = meta.get("namespace", "")
+    runner_name = (spec.get("resource") or {}).get("name", "")
+    if not uid or not ns or not runner_name:
+        return None
+    ann = meta.get("annotations") or {}
+    clusters = spec.get("clusters") or []
+    return {
+        "env_id": uid,
+        "namespace": ns,
+        "runner_name": runner_name,
+        "cluster": CLUSTER_ID or "karmada-cp",
+        "queued_since": ann.get(ANN_QUEUED_SINCE, ""),
+        "released_at": ann.get(ANN_GRANT_OPENED_AT, ""),
+        "released_cluster": clusters[0].get("name", "") if clusters else "",
+        "created_at": meta.get("creationTimestamp", ""),
+        "first_seen": now_utc().isoformat(),
+        "_updated_at": now_utc().isoformat(),
+    }
+
+
+def _sync_resource_bindings():
+    """周期 LIST ResourceBinding → UPSERT binding_history。
+
+    用 LIST 而非 watch：排队/释放时间戳在注解里是权威的，采集时刻无关精度；
+    binding 生命周期（排队+运行）远大于 LIST 周期，不会漏中间状态；删除
+    本身无需事件（记录已落库，released_at 为空即"仍在排队"）。
+    失败只告警，不影响同进程的 ER 补写。
+    """
+    if not _k8s_custom:
+        return
+    try:
+        rbs = _k8s_custom.list_cluster_custom_object(
+            group="work.karmada.io",
+            version="v1alpha2",
+            plural="resourcebindings",
+        )
+    except Exception as e:
+        log.error(f"列举 ResourceBinding 失败: {e}")
+        return
+
+    now = now_utc().isoformat()
+    rows = []
+    for item in rbs.get("items", []):
+        rec = _binding_to_record(item)
+        if rec:
+            rec["_updated_at"] = now
+            rows.append((
+                rec["env_id"], rec["namespace"], rec["runner_name"], rec["cluster"],
+                rec["queued_since"], rec["released_at"], rec["released_cluster"],
+                rec["created_at"], rec["first_seen"], rec["_updated_at"],
+            ))
+    if not rows:
+        return
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.executemany(_BINDING_UPSERT_SQL, rows)
+        conn.commit()
+        log.info(f"ResourceBinding 同步: {len(rows)} 条")
+    except Exception as e:
+        log.error(f"ResourceBinding 同步失败: {e}")
+        _put_conn(conn, error=True)
+        return
+    _put_conn(conn)
+
+
+def _binding_sync_loop():
+    if not ER_CROSS_ENRICH_ONLY:
+        # binding 只存在于 Karmada CP 面；普通成员集群 collector 不跑
+        return
+    while True:
+        time.sleep(BINDING_SYNC_INTERVAL)
+        try:
+            _sync_resource_bindings()
+        except Exception as e:
+            log.error(f"ResourceBinding 同步线程异常: {e}")
+
+
+# ──────────────────────────────────────────────────────────
 # 3.8.1 查询逻辑（SQL）
 # ──────────────────────────────────────────────────────────
 
@@ -2174,6 +2342,99 @@ def _rows_to_records(rows, col_names) -> list:
     return result
 
 
+# ── arc-fed 排队时间线 join（查询时关联，写时两边时序错开必丢）──────────────
+
+def _runner_join_key(rec: dict) -> tuple | None:
+    """pod 记录 → binding join 键 (namespace, runner_name)。
+
+    与 ER 补写同键：workflow pod 名 = <runner>-workflow；runner pod 本身
+    名 = <runner>。两者都关联（同一 job 的时间线）。
+    """
+    ns = rec.get("_namespace") or ""
+    name = rec.get("name") or ""
+    if not ns or not name:
+        return None
+    if name.endswith("-workflow"):
+        return (ns, name[: -len("-workflow")])
+    return (ns, name)
+
+
+def _attach_from_bindings(records: list, bindings: dict) -> list:
+    """把 binding 时间线合并进 pod 记录（纯函数，可单测）。
+
+    字段只在命中 binding 时附加（fed_ 前缀）：无 binding = 直连提交路径，
+    字段缺省即天然区分。时间轴：
+      queued_since ─(fed_hold_duration)─ released_at ─(Work 传播)─ pod 创建
+                    ─(wait_duration)─ 容器运行
+      fed_total_queue_duration = 容器开始运行时刻 − queued_since
+    """
+    for rec in records:
+        key = _runner_join_key(rec)
+        b = bindings.get(key) if key else None
+        if not b:
+            continue
+        rec["fed_queue_since"] = b.get("queued_since") or ""
+        rec["fed_released_at"] = b.get("released_at") or ""
+        rec["fed_released_cluster"] = b.get("released_cluster") or ""
+        q = parse_iso(b.get("queued_since") or "")
+        r = parse_iso(b.get("released_at") or "")
+        if q and r:
+            rec["fed_hold_duration"] = format_duration(
+                max(0, int((r - q).total_seconds())))
+        # 释放 → pod 创建 = Karmada Work 传播延迟（需 _pod_created，历史行没有）
+        p = parse_iso(rec.get("_pod_created") or "")
+        if r and p:
+            rec["fed_propagation_duration"] = format_duration(
+                max(0, int((p - r).total_seconds())))
+        # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）
+        s = parse_iso(rec.get("created_at") or "")
+        if q and s:
+            rec["fed_total_queue_duration"] = format_duration(
+                max(0, int((s - q).total_seconds())))
+    return records
+
+
+def _fetch_bindings(keys: set) -> dict:
+    """按 (namespace, runner_name) 键集批量取 binding 时间线。"""
+    if not keys:
+        return {}
+    key_list = list(keys)
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT namespace, runner_name, queued_since, released_at, "
+                "released_cluster FROM binding_history "
+                "WHERE (namespace, runner_name) IN %s",
+                (key_list,),
+            )
+            rows = cur.fetchall()
+        conn.commit()
+    except Exception as e:
+        # join 失败不能影响主查询：降级为无排队字段（与直连记录同形）
+        log.warning(f"binding_history 关联查询失败（忽略）: {e}")
+        _put_conn(conn, error=True)
+        return {}
+    _put_conn(conn)
+    return {
+        (ns, runner): {
+            "queued_since": qs or "",
+            "released_at": ra or "",
+            "released_cluster": rc or "",
+        }
+        for ns, runner, qs, ra, rc in rows
+    }
+
+
+def _attach_queue_fields(records: list) -> list:
+    keys = set()
+    for rec in records:
+        key = _runner_join_key(rec)
+        if key:
+            keys.add(key)
+    return _attach_from_bindings(records, _fetch_bindings(keys))
+
+
 def query_history(start_time: datetime, end_time: datetime,
                   status=None,
                   match_mode: str = "created",
@@ -2220,7 +2481,7 @@ def query_history(start_time: datetime, end_time: datetime,
     else:
         _put_conn(conn)
 
-    return _rows_to_records(rows, col_names)
+    return _attach_queue_fields(_rows_to_records(rows, col_names))
 
 
 def _capacity_rows_to_records(rows) -> list:
@@ -2531,6 +2792,8 @@ if __name__ == "__main__":
             sys.exit(1)
         log.info("ER 跨集群补写模式（Karmada CP），仅同步 EphemeralRunner …")
         threading.Thread(target=_runner_sync_loop, daemon=True, name="runner-sync").start()
+        # arc-fed 排队时间线：binding 只在 CP 面，同一 collector 顺带采集
+        threading.Thread(target=_binding_sync_loop, daemon=True, name="binding-sync").start()
         threading.Event().wait()
 
     if MODE in ("collector", "standalone"):

@@ -1,6 +1,6 @@
 # pod-history-api 架构文档
 
-> 最后更新：2026-11-13 | 对应代码版本：main `20261113-1505`
+> 最后更新：2026-12-04 | 对应代码版本：feat/binding-queue-timeline
 
 ## 1. 系统概述
 
@@ -9,6 +9,7 @@ pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符�
 - **Pod 生命周期历史**：watch 各集群 Pod 事件（ADDED/MODIFIED/DELETED），记录从容器启动到终止的完整生命周期
 - **集群卡数快照**：每 5 分钟采集各集群加速卡（NPU/GPU）的总数、已用数、可用数
 - **CI 工作流富化**：从 EphemeralRunner（GitHub Actions）/ AtomGit 注解 / Buildkite 注解中提取工作流信息，写入 Pod 记录
+- **arc-fed 联邦排队时间线**：采集 Karmada CP 面 ResourceBinding 的排队/释放时间戳（`binding_history` 表），与 Pod 记录 join，输出资源不足被锁（held）→ 分配到集群 的完整排队时间轴（`fed_*` 字段）
 
 ## 2. 整体架构
 
@@ -105,6 +106,12 @@ WHERE name = %s
 - 只查 CP 面的 EphemeralRunner（每 30s）
 - 按 `(namespace, runner_name)` 跨写所有集群的 `-workflow` 记录（SQL 同上，额外加 `_namespace = %s` 过滤）
 - **不** watch Pod、**不**采集容量（避免数据重复）
+- **（2026-12）每 60s LIST 一次 CP 面的 ResourceBinding**（`spec.schedulerName=arc-dispatcher`），
+  按注解提取 `ascend-ci.com/queued-since` / `ascend-ci.com/grant-opened-at`，UPSERT 到
+  `binding_history` 表（`first_seen` 只在 INSERT 写入）。用 LIST 而非 watch：时间戳在
+  注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。查询时按
+  `(namespace, runner_name)` 与 Pod 记录 join 输出 `fed_*` 字段；`released_at` 为空的
+  行即"当前排队中"。凭证需加 `work.karmada.io/resourcebindings` 的 `list` 权限。
 
 ### 4.4 场景 D：VPN 接入内网集群（sz-lab）
 
@@ -157,6 +164,20 @@ extend_env_comments = CASE WHEN EXCLUDED.extend_env_comments IN ('', '{}')
 |----|------|
 | cluster + snapshot_time | 主键，每集群每 5 分钟一行 |
 | total_cards / used_cards / node_count | 总卡 / 已用 / 有加速卡的节点数 |
+
+### 5.3 binding_history（arc-fed 排队时间线）
+
+| 列 | 说明 |
+|----|------|
+| env_id | ResourceBinding UID（主键，与 pod_history 的 Pod UID 语义隔离） |
+| namespace + runner_name | join 键：`spec.resource.name` = runner 名（workflow pod 名剥 `-workflow`） |
+| queued_since / released_at | 注解时间戳：首次被观察到 held / 释放到集群 |
+| released_cluster | `spec.clusters[0]`，分配到的成员集群 |
+| created_at / first_seen | binding 创建时间 / 采集器首见（识别 dispatcher 停机漏记） |
+| cluster | CP 标识（karmada-cp；多联邦 CP 各一行区分） |
+
+`released_at` 为空的行 = 当前仍在排队（实时队列视图）。保留策略与
+pod_history 一致（30 天，按 created_at 清理）。
 | nodes | JSON 数组：`[{node_ip, resource_name, service_type, cards, used}]` |
 | status / error | ok / failed（采集失败如实记录） |
 
