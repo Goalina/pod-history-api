@@ -278,6 +278,43 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 
 ---
 
+#### `envs[].fed_queue_since` / `fed_hold_duration` / `fed_released_at` / `fed_released_cluster` / `fed_propagation_duration` / `fed_total_queue_duration`
+
+- **类型：** string（时间字段为 ISO 8601，时长字段与 `wait_duration` 同格式）
+- **示例：**
+  ```json
+  {
+    "fed_queue_since":   "2026-12-03T02:00:00Z",
+    "fed_hold_duration": "18m40s",
+    "fed_released_at":   "2026-12-03T02:18:40Z",
+    "fed_released_cluster": "gy-004",
+    "fed_propagation_duration": "20s",
+    "fed_total_queue_duration": "21m10s"
+  }
+  ```
+- **说明：** arc-fedsched 联邦排队时间线。直连提交（不经联邦）的 Pod 没有这些
+  字段——字段缺省即区分两种提交路径。时间轴：
+  ```
+  fed_queue_since ─(fed_hold_duration)─ fed_released_at ─(Karmada Work 传播)─ Pod 创建
+                  ─(wait_duration)─ 容器运行
+  fed_total_queue_duration = 容器开始运行时刻 − fed_queue_since
+  ```
+- **来源：** Karmada CP 面 ResourceBinding 上的注解
+  （`ascend-ci.com/queued-since`、`ascend-ci.com/grant-opened-at`），按
+  `(namespace, runner 名)` 与 Pod 记录关联
+- **字段条件性出现：**
+  - `fed_hold_duration`：排队与释放时间戳都存在才有
+  - `fed_propagation_duration`：需要 `_pod_created`（新采集的记录起存，历史记录无）
+  - `fed_total_queue_duration`：Pod 已开始运行才有（排队中的记录没有）
+  - binding 仍在排队（未释放）：只有 `fed_queue_since` 等基础字段，时长字段缺省
+- **语义注意：** `queued-since` 是 dispatcher **首次观察到** binding 被锁住的
+  时刻；dispatcher 停机或冷启动慢的时段会低估 hold 时长（数据库
+  `binding_history.first_seen` 可用于识别漏记）。shadow 灰度期 binding 照常被
+  stamp/释放，期间数据是切换基线而非正式容量数据。仍在排队（未释放）的记录
+  只有基础字段，时长字段缺省。
+
+---
+
 #### `envs[].groups`
 
 - **类型：** object

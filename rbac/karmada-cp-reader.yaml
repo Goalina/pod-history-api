@@ -1,0 +1,47 @@
+# Karmada CP 面只读采集身份（karmada-cp collector 用）
+#
+# pod-history-api 的 karmada-cp collector（ER_CROSS_ENRICH_ONLY 模式）经
+# kubeconfig（Vault 注入）访问 Karmada CP（1.95.146.120:32443），采集：
+#   - EphemeralRunner（actions.github.com）：ER 跨集群补写（原有功能）
+#   - ResourceBinding（work.karmada.io）：arc-fed 排队时间线（binding_history）
+#
+# 2026-12 起使用专用身份 pod-history-cp-reader（此前为 pod-history-er-enrich，
+# 仅 ephemeralrunners 权限，无 resourcebindings 访问）。本清单即 CP 侧实际
+# 部署的对象（kubectl apply 即可，幂等）。
+#
+# 凭证铸造（运维参考）：
+#   TOKEN=$(kubectl --kubeconfig <admin> create token pod-history-cp-reader \
+#             -n arc-history --duration=26280h)
+# 用 TOKEN + 集群 CA 组装 kubeconfig 后存入 Vault（internal/data/ascend/
+# npu-exporter 下的 karmadacp key 或新 key），当前签发的 token 有效期至
+# 2029-12-03。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pod-history-cp-reader
+  namespace: arc-history
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pod-history-cp-reader-role
+rules:
+  - apiGroups: ["actions.github.com"]
+    resources: ["ephemeralrunners"]
+    verbs: ["get", "list"]
+  - apiGroups: ["work.karmada.io"]
+    resources: ["resourcebindings"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pod-history-cp-reader-binding
+subjects:
+  - kind: ServiceAccount
+    name: pod-history-cp-reader
+    namespace: arc-history
+roleRef:
+  kind: ClusterRole
+  apiGroup: rbac.authorization.k8s.io
+  name: pod-history-cp-reader-role
