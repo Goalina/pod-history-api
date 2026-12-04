@@ -218,9 +218,46 @@ def test_sync_resource_bindings():
     print("PASS: 失败与空结果的降级行为")
 
 
+def test_fetch_bindings_param_shape():
+    # 回归 review 阻断项：IN %s 的参数必须是 tuple（list 被 psycopg2 渲染成
+    # ARRAY[...]，IN 右侧 PG 语法错误，_fetch_bindings 每次静默降级）。
+    ns = _load_server_ns()
+    conn = FakeConn()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+
+    keys = {("arc-runners", "runner-a"), ("arc-runners", "runner-b")}
+    ns["_fetch_bindings"](keys)
+    sql, params = conn.cur.executed[0]
+    assert isinstance(params, tuple) and len(params) == 1
+    assert isinstance(params[0], tuple), "IN 参数必须是 tuple，不是 list"
+    assert set(params[0]) == keys
+    # P3 防御：同名复用时取最新（ASC + dict 覆盖语义）
+    assert "ORDER BY created_at ASC" in sql
+
+    # 有 psycopg2 时直接断言渲染形状（与 review 的实证链同口径）
+    try:
+        import psycopg2.extensions
+    except ImportError:
+        print("SKIP: psycopg2 不可用，跳过渲染形状断言")
+        return
+    for k in (keys, {("arc-runners", "runner-single")}):
+        quoted = psycopg2.extensions.adapt(tuple(k)).getquoted().decode()
+        assert quoted.startswith("(("), quoted
+        assert "ARRAY" not in quoted, quoted
+
+    # 空 key 集：不碰 DB
+    conn2 = FakeConn()
+    ns["_get_conn"] = lambda: conn2
+    assert ns["_fetch_bindings"](set()) == {}
+    assert conn2.cur.executed == []
+    print("PASS: _fetch_bindings 参数形状（tuple 渲染为行构造器列表）")
+
+
 if __name__ == "__main__":
     test_binding_to_record()
     test_runner_join_key()
     test_attach_from_bindings()
     test_sync_resource_bindings()
+    test_fetch_bindings_param_shape()
     print("\n全部测试通过")

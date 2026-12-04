@@ -2398,14 +2398,19 @@ def _fetch_bindings(keys: set) -> dict:
     """按 (namespace, runner_name) 键集批量取 binding 时间线。"""
     if not keys:
         return {}
-    key_list = list(keys)
+    # psycopg2 适配形状：list 渲染为 ARRAY[...]（IN 右侧是 PG 语法错误，每次
+    # 查询必失败并静默降级）；tuple 渲染为行构造器列表 ((a,b),(c,d))。
+    key_list = tuple(keys)
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
+            # ORDER BY created_at ASC：同名复用（同 join 键多行）时最新一条
+            # 最后落入 dict、覆盖旧值（P3 防御，现网零重复）
             cur.execute(
                 "SELECT namespace, runner_name, queued_since, released_at, "
                 "released_cluster FROM binding_history "
-                "WHERE (namespace, runner_name) IN %s",
+                "WHERE (namespace, runner_name) IN %s "
+                "ORDER BY created_at ASC",
                 (key_list,),
             )
             rows = cur.fetchall()
