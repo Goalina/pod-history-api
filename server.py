@@ -2187,6 +2187,13 @@ def _binding_to_record(rb: dict) -> dict | None:
         return None
     ann = meta.get("annotations") or {}
     clusters = spec.get("clusters") or []
+    # creationTimestamp 是 "...Z" 形态，与清理 cutoff 的 isoformat（带
+    # +00:00）混做 TEXT 比较有边界误差：写入时归一化成同一形态
+    created = meta.get("creationTimestamp", "")
+    if created:
+        parsed = parse_iso(created)
+        if parsed:
+            created = parsed.isoformat()
     return {
         "env_id": uid,
         "namespace": ns,
@@ -2195,7 +2202,7 @@ def _binding_to_record(rb: dict) -> dict | None:
         "queued_since": ann.get(ANN_QUEUED_SINCE, ""),
         "released_at": ann.get(ANN_GRANT_OPENED_AT, ""),
         "released_cluster": clusters[0].get("name", "") if clusters else "",
-        "created_at": meta.get("creationTimestamp", ""),
+        "created_at": created,
         "first_seen": now_utc().isoformat(),
         "_updated_at": now_utc().isoformat(),
     }
@@ -2394,26 +2401,42 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
     return records
 
 
+# 单条 IN 的行构造器数上限：主路由无分页（已知 issue #10，大窗口可回
+# 数十万行），巨型 SQL 的 psycopg2 adapt + PG parse/plan 开销会叠在本来就
+# 最慢的端点上，每次查询都要付。
+_FETCH_BINDINGS_BATCH = 2000
+
+
 def _fetch_bindings(keys: set) -> dict:
-    """按 (namespace, runner_name) 键集批量取 binding 时间线。"""
+    """按 (namespace, runner_name) 键集批量取 binding 时间线。
+
+    键分批查询后合并：批间键互斥；批内 ORDER BY created_at ASC 让同名
+    复用（同 join 键多行）时最新一条覆盖旧值（P3 防御，现网零重复）。
+    """
     if not keys:
         return {}
     # psycopg2 适配形状：list 渲染为 ARRAY[...]（IN 右侧是 PG 语法错误，每次
     # 查询必失败并静默降级）；tuple 渲染为行构造器列表 ((a,b),(c,d))。
     key_list = tuple(keys)
+    result = {}
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
-            # ORDER BY created_at ASC：同名复用（同 join 键多行）时最新一条
-            # 最后落入 dict、覆盖旧值（P3 防御，现网零重复）
-            cur.execute(
-                "SELECT namespace, runner_name, queued_since, released_at, "
-                "released_cluster FROM binding_history "
-                "WHERE (namespace, runner_name) IN %s "
-                "ORDER BY created_at ASC",
-                (key_list,),
-            )
-            rows = cur.fetchall()
+            for i in range(0, len(key_list), _FETCH_BINDINGS_BATCH):
+                batch = key_list[i:i + _FETCH_BINDINGS_BATCH]
+                cur.execute(
+                    "SELECT namespace, runner_name, queued_since, released_at, "
+                    "released_cluster FROM binding_history "
+                    "WHERE (namespace, runner_name) IN %s "
+                    "ORDER BY created_at ASC",
+                    (batch,),
+                )
+                for ns, runner, qs, ra, rc in cur.fetchall():
+                    result[(ns, runner)] = {
+                        "queued_since": qs or "",
+                        "released_at": ra or "",
+                        "released_cluster": rc or "",
+                    }
         conn.commit()
     except Exception as e:
         # join 失败不能影响主查询：降级为无排队字段（与直连记录同形）
@@ -2421,14 +2444,7 @@ def _fetch_bindings(keys: set) -> dict:
         _put_conn(conn, error=True)
         return {}
     _put_conn(conn)
-    return {
-        (ns, runner): {
-            "queued_since": qs or "",
-            "released_at": ra or "",
-            "released_cluster": rc or "",
-        }
-        for ns, runner, qs, ra, rc in rows
-    }
+    return result
 
 
 def _attach_queue_fields(records: list) -> list:

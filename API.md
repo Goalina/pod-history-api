@@ -310,7 +310,8 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 - **语义注意：** `queued-since` 是 dispatcher **首次观察到** binding 被锁住的
   时刻；dispatcher 停机或冷启动慢的时段会低估 hold 时长（数据库
   `binding_history.first_seen` 可用于识别漏记）。shadow 灰度期 binding 照常被
-  stamp/释放，期间数据是切换基线而非正式容量数据。
+  stamp/释放，期间数据是切换基线而非正式容量数据。仍在排队（未释放）的记录
+  只有基础字段，时长字段缺省。
 
 ---
 

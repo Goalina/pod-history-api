@@ -93,7 +93,7 @@ def test_binding_to_record():
     assert rec["queued_since"] == "2026-12-03T02:00:00Z"
     assert rec["released_at"] == "2026-12-03T02:18:40Z"
     assert rec["released_cluster"] == "gy-004"
-    assert rec["created_at"] == "2026-12-03T01:59:50Z"
+    assert rec["created_at"] == "2026-12-03T01:59:50+00:00"  # Z 归一化为 isoformat
 
     # 非 arc-dispatcher 的 binding 不采集
     assert ns["_binding_to_record"](_rb(scheduler="karmada-scheduler")) is None
@@ -254,10 +254,48 @@ def test_fetch_bindings_param_shape():
     print("PASS: _fetch_bindings 参数形状（tuple 渲染为行构造器列表）")
 
 
+def test_fetch_bindings_batches():
+    # 回归 review 性能项：无分页主路由可回数十万键，必须分批查询。
+    ns = _load_server_ns()
+    conn = FakeConn()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+    batch_size = ns["_FETCH_BINDINGS_BATCH"]
+
+    keys = {(f"ns-{i // 100}", f"runner-{i}") for i in range(batch_size * 2 + 1)}
+    ns["_fetch_bindings"](keys)
+
+    executes = conn.cur.executed
+    assert len(executes) == 3, f"期望 3 批，实际 {len(executes)}"
+    seen = set()
+    for sql, (batch,) in executes:
+        assert "ORDER BY created_at ASC" in sql
+        assert isinstance(batch, tuple) and 0 < len(batch) <= batch_size
+        # 批间键互斥（每键恰好出现在一批）
+        assert not (seen & set(batch))
+        seen |= set(batch)
+    assert seen == keys
+    print(f"PASS: _fetch_bindings 分批（{len(keys)} 键 → {len(executes)} 批，批间互斥）")
+
+
+def test_binding_created_at_normalized():
+    # 回归 review nit：creationTimestamp 是 "...Z" 形态，与清理 cutoff 的
+    # isoformat 混做 TEXT 比较有边界误差——写入时归一化成同一形态。
+    ns = _load_server_ns()
+    rec = ns["_binding_to_record"](_rb())
+    assert rec["created_at"] == "2026-12-03T01:59:50+00:00", rec["created_at"]
+    # 坏时间戳：保留原文，不让单条脏数据挡住整批 UPSERT
+    rec2 = ns["_binding_to_record"](_rb(created="not-a-time"))
+    assert rec2["created_at"] == "not-a-time"
+    print("PASS: created_at 写入时归一化（Z → isoformat）")
+
+
 if __name__ == "__main__":
     test_binding_to_record()
     test_runner_join_key()
     test_attach_from_bindings()
     test_sync_resource_bindings()
     test_fetch_bindings_param_shape()
+    test_fetch_bindings_batches()
+    test_binding_created_at_normalized()
     print("\n全部测试通过")

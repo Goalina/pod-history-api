@@ -164,6 +164,8 @@ extend_env_comments = CASE WHEN EXCLUDED.extend_env_comments IN ('', '{}')
 |----|------|
 | cluster + snapshot_time | 主键，每集群每 5 分钟一行 |
 | total_cards / used_cards / node_count | 总卡 / 已用 / 有加速卡的节点数 |
+| nodes | JSON 数组：`[{node_ip, resource_name, service_type, cards, used}]` |
+| status / error | ok / failed（采集失败如实记录） |
 
 ### 5.3 binding_history（arc-fed 排队时间线）
 
@@ -173,13 +175,14 @@ extend_env_comments = CASE WHEN EXCLUDED.extend_env_comments IN ('', '{}')
 | namespace + runner_name | join 键：`spec.resource.name` = runner 名（workflow pod 名剥 `-workflow`） |
 | queued_since / released_at | 注解时间戳：首次被观察到 held / 释放到集群 |
 | released_cluster | `spec.clusters[0]`，分配到的成员集群 |
-| created_at / first_seen | binding 创建时间 / 采集器首见（识别 dispatcher 停机漏记） |
+| created_at / first_seen | binding 创建时间（写入时归一化为 isoformat，与清理 cutoff 同形态）/ 采集器首见（识别 dispatcher 停机漏记） |
 | cluster | CP 标识（karmada-cp；多联邦 CP 各一行区分） |
 
-`released_at` 为空的行 = 当前仍在排队（实时队列视图）。保留策略与
+`released_at` 为空的行 = 当前仍在排队——**或排队中被取消后残留的行**（binding
+被删除后行不再更新，最长存活 30 天）。把这张表当实时队列视图用时，用
+`_updated_at` 陈旧度区分：超过约 2×LIST 周期（默认 120s）未更新即 binding
+已消失（正常排队中的行每个 LIST 周期都会刷新 `_updated_at`）。保留策略与
 pod_history 一致（30 天，按 created_at 清理）。
-| nodes | JSON 数组：`[{node_ip, resource_name, service_type, cards, used}]` |
-| status / error | ok / failed（采集失败如实记录） |
 
 ## 6. K8s API 最小权限
 
