@@ -111,7 +111,8 @@ WHERE name = %s
   `binding_history` 表（`first_seen` 只在 INSERT 写入）。用 LIST 而非 watch：时间戳在
   注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。查询时按
   `(namespace, runner_name)` 与 Pod 记录 join 输出 `fed_*` 字段；`released_at` 为空的
-  行即"当前排队中"。凭证需加 `work.karmada.io/resourcebindings` 的 `list` 权限。
+  行即"当前排队中"。凭证使用专用只读身份 `pod-history-cp-reader`（清单
+  `rbac/karmada-cp-reader.yaml`：ephemeralrunners 与 resourcebindings 的 get/list）。
 
 ### 4.4 场景 D：VPN 接入内网集群（sz-lab）
 
@@ -205,14 +206,18 @@ rules:
   verbs: [get, list]              # EphemeralRunner 富化
 ```
 
-### 6.2 Karmada CP ER 补写（karmada-cp 专用）
+### 6.2 Karmada CP 采集（karmada-cp 专用，ER 补写 + binding 时间线）
 
 ```yaml
-# ClusterRole: pod-history-er-enrich-role（最小权限，只有 ER 读）
+# ClusterRole: pod-history-cp-reader-role（最小权限，只读）
+# 完整清单（SA + ClusterRole + Binding）见 rbac/karmada-cp-reader.yaml
 rules:
 - apiGroups: [actions.github.com]
   resources: [ephemeralrunners]
-  verbs: [get, list]
+  verbs: [get, list]              # ER 跨集群补写
+- apiGroups: [work.karmada.io]
+  resources: [resourcebindings]
+  verbs: [get, list]              # arc-fed 排队时间线
 ```
 
 不需要 pods/nodes 权限（不 watch Pod、不采集容量）。
@@ -348,5 +353,5 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 ### 9.2 Karmada CP 集群额外步骤
 
 - Deployment 设 `ER_CROSS_ENRICH_ONLY=true`
-- ClusterRole 只需要 `ephemeralrunners: get, list`
+- ClusterRole 用专用只读身份 `pod-history-cp-reader`（清单 `rbac/karmada-cp-reader.yaml`：`ephemeralrunners` + `resourcebindings` 的 get/list）
 - **不要**加 watch Pod 权限（CP 面和成员集群 Pod UID 不同，会产生重复记录）
