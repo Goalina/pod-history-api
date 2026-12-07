@@ -49,7 +49,7 @@ pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符�
 
 | 环境变量 | 效果 | 用于 |
 |----------|------|------|
-| `ER_CROSS_ENRICH_ONLY=true` | 只跑 runner-sync（ER 跨写），不 watch Pod / 不采集容量 / 不启动 cleanup | Karmada CP 面 |
+| `ER_CROSS_ENRICH_ONLY=true` | 只跑 runner-sync（ER 跨写）+ binding-sync（arc-fed 排队时间线），不 watch Pod / 不采集容量 / 不启动 cleanup | Karmada CP 面 |
 | `KUBECONFIG_PATH` | 指定远程集群 kubeconfig（Vault 注入） | 除 gy-006 外所有 collector |
 
 ## 3. 当前集群清单
@@ -183,7 +183,10 @@ extend_env_comments = CASE WHEN EXCLUDED.extend_env_comments IN ('', '{}')
 被删除后行不再更新，最长存活 30 天）。把这张表当实时队列视图用时，用
 `_updated_at` 陈旧度区分：超过约 2×LIST 周期（默认 120s）未更新即 binding
 已消失（正常排队中的行每个 LIST 周期都会刷新 `_updated_at`）。保留策略与
-pod_history 一致（30 天，按 created_at 清理）。
+pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_since` /
+`released_at` 带空值保护（CASE WHEN 保留旧值，同 4.5 场景 E）：异常路径抓到
+空注解时不会覆盖已落库的时间线；坏 `creationTimestamp` 归一化失败写空串
+（可被清理、同名去重时不误当最新）。
 
 ## 6. K8s API 最小权限
 

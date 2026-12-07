@@ -284,10 +284,53 @@ def test_binding_created_at_normalized():
     ns = _load_server_ns()
     rec = ns["_binding_to_record"](_rb())
     assert rec["created_at"] == "2026-12-03T01:59:50+00:00", rec["created_at"]
-    # 坏时间戳：保留原文，不让单条脏数据挡住整批 UPSERT
+    # 坏时间戳：写空串（TEXT 排序里非 ISO 文本大于一切时间戳，保留原文
+    # 会让脏行同名去重时"最新获胜"且永不命中 30 天清理）
     rec2 = ns["_binding_to_record"](_rb(created="not-a-time"))
-    assert rec2["created_at"] == "not-a-time"
-    print("PASS: created_at 写入时归一化（Z → isoformat）")
+    assert rec2["created_at"] == ""
+    print("PASS: created_at 写入时归一化（Z → isoformat；坏值 → 空串）")
+
+
+def test_binding_upsert_empty_value_guard():
+    # 回归 review P3：queued_since / released_at 无条件取 EXCLUDED，某轮
+    # LIST 抓到注解被清空且 binding 随即删除时，空值永久覆盖时间线。
+    ns = _load_server_ns()
+    sql = ns["_BINDING_UPSERT_SQL"]
+    assert "CASE WHEN EXCLUDED.queued_since = ''" in sql
+    assert "CASE WHEN EXCLUDED.released_at = ''" in sql
+    # first_seen 语义不变：ON CONFLICT 保留原值
+    assert "first_seen = binding_history.first_seen" in sql
+    # 其余列仍为无条件覆盖（不为空值语义加保护）
+    for col in ("namespace", "runner_name", "cluster", "released_cluster",
+                "created_at", "_updated_at"):
+        assert f"{col} = EXCLUDED.{col}," in sql or f"{col} = EXCLUDED.{col}\n" in sql
+    print("PASS: binding UPSERT 时间戳空值保护（CASE WHEN 保留旧值）")
+
+
+def test_attach_queue_fields_guard():
+    # 回归 review P2：join 路径失败（含连接池耗尽——_get_conn 在
+    # _fetch_bindings 的 try 外）不能穿透 query_history → do_GET 造成
+    # TCP reset；应降级为无 fed_ 字段的原始记录（Bug 5 同款兜底）。
+    ns = _load_server_ns()
+    recs = [{"name": "runner-abc-workflow", "_namespace": "arc-runners"}]
+
+    def _boom(keys):
+        raise RuntimeError("connection pool exhausted")
+
+    ns["_fetch_bindings"] = _boom
+    out = ns["_attach_queue_fields"](list(recs))
+    assert out is not None and len(out) == 1
+    assert not any(k.startswith("fed_") for k in out[0])
+    # _attach_from_bindings 自身失败同样被兜住
+    ns["_fetch_bindings"] = lambda keys: {}
+    ns["_attach_from_bindings"] = _boom_from_bindings
+    out2 = ns["_attach_queue_fields"](list(recs))
+    assert len(out2) == 1 and not any(k.startswith("fed_") for k in out2[0])
+    print("PASS: _attach_queue_fields 兜底（join 失败降级不穿透）")
+
+
+def _boom_from_bindings(records, bindings):
+    raise RuntimeError("pure function exploded")
 
 
 def test_upsert_sql_shape():
@@ -321,5 +364,7 @@ if __name__ == "__main__":
     test_fetch_bindings_param_shape()
     test_fetch_bindings_batches()
     test_binding_created_at_normalized()
+    test_binding_upsert_empty_value_guard()
+    test_attach_queue_fields_guard()
     test_upsert_sql_shape()
     print("\n全部测试通过")
