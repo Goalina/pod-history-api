@@ -294,16 +294,19 @@ def test_upsert_sql_shape():
     # 两轮 review 都抓的是"形状类"盲区（IN 参数、批间互斥）——这条把
     # _UPSERT_SQL 的列数 / VALUES 占位符数 / _flush_buffer 元组项数
     # 三者一致性固化成断言，防以后加列时只改两处漏一处。
-    ns = _load_server_ns()
+    # 元组项数只数 executemany 参数元组内的项（r.get( 与 now_utc().isoformat()）；
+    # 不能数整个 _flush_buffer 的 r.get(——尾部清理块还有一个游离的
+    # r.get("env_id")，混进计数会与元组缺项恰好抵消（曾靠该巧合通过）。
     import re
+    src = open(_SERVER_PY, encoding="utf-8").read()
     m = re.search(
         r"_UPSERT_SQL = \"\"\".*?INSERT INTO pod_history\s*\((.*?)\)\s*VALUES\s*\((.*?)\)",
-        open(_SERVER_PY, encoding="utf-8").read(), re.S)
+        src, re.S)
     cols = [c.strip() for c in m.group(1).replace("\n", " ").split(",")]
     placeholders = m.group(2).count("%s")
-    src = open(_SERVER_PY, encoding="utf-8").read()
     flush = src[src.index("def _flush_buffer"):src.index("def _flush_loop")]
-    tuple_items = flush.count("r.get(")
+    tuple_part = flush[flush.index("executemany"):flush.index(") for r in records")]
+    tuple_items = tuple_part.count("r.get(") + tuple_part.count("now_utc().isoformat()")
     assert len(cols) == placeholders == tuple_items, \
         f"UPSERT 形状不一致: cols={len(cols)} placeholders={placeholders} flush={tuple_items}"
     assert cols[-1] == "_updated_at" and "_pod_created" in cols
