@@ -485,6 +485,11 @@ _BINDING_INDEXES_SQL = [
 
 # first_seen 只在 INSERT 时写入：ON CONFLICT 保留原值（与 queued-since "写一次"
 # 的语义对齐，重启不会把首见时间刷成最新）。
+# queued_since / released_at 空值保护（与 extend_env_comments 的 CASE WHEN
+# 同类，见"场景 E"）：若某轮 LIST 恰好抓到注解被清空/重写（break-glass、
+# re-queue）且 binding 在下一轮 LIST 前被删除，最后落库的不能是空值——
+# 时间线永久丢失，行还会被误读成"排队中/取消残留"。前提是注解按设计只增
+# 不改，空值只可能来自异常路径，故保留旧值。
 _BINDING_UPSERT_SQL = """
     INSERT INTO binding_history
         (env_id, namespace, runner_name, cluster, queued_since, released_at,
@@ -494,8 +499,12 @@ _BINDING_UPSERT_SQL = """
         namespace = EXCLUDED.namespace,
         runner_name = EXCLUDED.runner_name,
         cluster = EXCLUDED.cluster,
-        queued_since = EXCLUDED.queued_since,
-        released_at = EXCLUDED.released_at,
+        queued_since = CASE WHEN EXCLUDED.queued_since = ''
+                            THEN binding_history.queued_since
+                            ELSE EXCLUDED.queued_since END,
+        released_at = CASE WHEN EXCLUDED.released_at = ''
+                           THEN binding_history.released_at
+                           ELSE EXCLUDED.released_at END,
         released_cluster = EXCLUDED.released_cluster,
         created_at = EXCLUDED.created_at,
         first_seen = binding_history.first_seen,
@@ -2188,12 +2197,14 @@ def _binding_to_record(rb: dict) -> dict | None:
     ann = meta.get("annotations") or {}
     clusters = spec.get("clusters") or []
     # creationTimestamp 是 "...Z" 形态，与清理 cutoff 的 isoformat（带
-    # +00:00）混做 TEXT 比较有边界误差：写入时归一化成同一形态
+    # +00:00）混做 TEXT 比较有边界误差：写入时归一化成同一形态。归一化
+    # 失败写空串而非保留原文：非 ISO 文本在 TEXT 排序里大于一切时间戳，
+    # 保留原文会让脏行在同名去重时"最新获胜"、且永不命中 30 天清理；
+    # 空串两个坑都消掉（排序最小 + 小于任何 cutoff）。
     created = meta.get("creationTimestamp", "")
     if created:
         parsed = parse_iso(created)
-        if parsed:
-            created = parsed.isoformat()
+        created = parsed.isoformat() if parsed else ""
     return {
         "env_id": uid,
         "namespace": ns,
@@ -2448,12 +2459,19 @@ def _fetch_bindings(keys: set) -> dict:
 
 
 def _attach_queue_fields(records: list) -> list:
-    keys = set()
-    for rec in records:
-        key = _runner_join_key(rec)
-        if key:
-            keys.add(key)
-    return _attach_from_bindings(records, _fetch_bindings(keys))
+    # Bug 5 同款兜底：join 路径任何失败（含连接池耗尽——_get_conn 在
+    # _fetch_bindings 的 try 外，池满即 PoolError）都不能穿透 query_history
+    # → do_GET，否则客户端收到 TCP reset，主查询结果全丢。
+    try:
+        keys = set()
+        for rec in records:
+            key = _runner_join_key(rec)
+            if key:
+                keys.add(key)
+        return _attach_from_bindings(records, _fetch_bindings(keys))
+    except Exception as e:
+        log.warning(f"fed 字段关联失败（忽略，降级为无 fed_ 字段）: {e}")
+        return records
 
 
 def query_history(start_time: datetime, end_time: datetime,

@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 
 ### Added
 - 新增 arc-fed 联邦排队时间线，补齐 Karmada 化后 `wait_duration`（Pod Pending 段）看不见的"资源不足被 hold 在 CP 面 → 分配到集群"排队段：
-  - karmada-cp collector（`ER_CROSS_ENRICH_ONLY` 模式）新增 binding-sync 线程：每 `BINDING_SYNC_INTERVAL`（默认 60s）LIST CP 面 `spec.schedulerName=arc-dispatcher` 的 ResourceBinding，按注解 `ascend-ci.com/queued-since` / `grant-opened-at` 提取排队/释放时间戳，UPSERT 新表 `binding_history`（主键 = binding UID；`first_seen` 仅 INSERT 写入，upsert 保留旧值；`released_at` 为空 = 当前排队中）。用 LIST 而非 watch：时间戳在注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。前置：karmada-cp 凭证（Vault `karmadacp`）加 `work.karmada.io/resourcebindings` 的 `list` 权限
+  - karmada-cp collector（`ER_CROSS_ENRICH_ONLY` 模式）新增 binding-sync 线程：每 `BINDING_SYNC_INTERVAL`（默认 60s）LIST CP 面 `spec.schedulerName=arc-dispatcher` 的 ResourceBinding，按注解 `ascend-ci.com/queued-since` / `grant-opened-at` 提取排队/释放时间戳，UPSERT 新表 `binding_history`（主键 = binding UID；`first_seen` 仅 INSERT 写入，upsert 保留旧值；`released_at` 为空 = 当前排队中）。用 LIST 而非 watch：时间戳在注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。前置：CP 侧专用只读身份 `pod-history-cp-reader`（清单 `rbac/karmada-cp-reader.yaml`：`ephemeralrunners` 与 `resourcebindings` 的 get/list，凭据经 Vault 注入）
   - 主路由 `GET /api/v1/envs/history` 的 `envs[]` 查询时按 `(namespace, runner 名)` 关联（与 ER 跨写同键；键分批 `IN`，每批 2000 行构造器，避免无分页主路由的巨型 SQL），新增 6 个字段：`fed_queue_since` / `fed_hold_duration`（资源不足 → 分配到集群）/ `fed_released_at` / `fed_released_cluster` / `fed_propagation_duration`（释放 → Pod 创建，Karmada Work 传播延迟）/ `fed_total_queue_duration`（排队开始 → 容器运行，完整口径）。无 binding 的记录（直连提交路径）字段缺省，天然区分；关联失败降级为无字段，不影响主查询
   - `pod_history` 新增 `_pod_created` 列（Pod `metadata.creationTimestamp`；`created_at` 存的是 `status.startTime`），使 Work 传播延迟可计算（新采集的记录起存）
   - 语义边界（详见 API.md）：`queued-since` 是 dispatcher 首次观察到 held 的时刻（停机/冷启动时段低估，`first_seen` 可识别漏记）；shadow 灰度期 binding 照常 stamp/释放，期间数据是切换基线而非正式容量数据
@@ -66,6 +66,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
   - 拿不到迁移锁时校验 `pod_history` 必需列是否齐全：缺列则快速失败重启重试，避免带缺列对外服务；迁移在 autocommit 下逐条提交、非原子，要求所有迁移语句幂等
 
 ### Fixed
+- fed 字段关联（`_attach_queue_fields`）整体兜底 try/except（Bug 5 同款）：连接池耗尽时 `_get_conn()` 在 `_fetch_bindings` 的 try 外抛 PoolError，原会穿透 `query_history` → `do_GET` 造成 TCP reset、主查询结果全丢；现在降级为无 `fed_*` 字段的记录并打 warning
+- `binding_history` UPSERT 的 `queued_since` / `released_at` 加空值保护（CASE WHEN 保留旧值，与 `extend_env_comments` 同款）：若某轮 LIST 恰好抓到注解被清空/重写且 binding 随即删除，原会把空值永久落库（时间线丢失，行被误读成"排队中/取消残留"）
+- binding 坏 `created_at`（`creationTimestamp` 不可解析）改为写空串而非保留原文：非 ISO 文本在 TEXT 排序里大于一切时间戳，保留原文会让脏行在同名去重时"最新获胜"、且永不命中 30 天清理；空串两个坑都消掉
+- `test_upsert_sql_shape` 计数口径修正：只数 `_flush_buffer` 的 executemany 参数元组内项数（`r.get(` + `now_utc().isoformat()`），排除尾部清理块的游离 `r.get("env_id")`——原口径与元组缺项恰好抵消（23+1=24），属巧合通过
 - 远程集群 history 代理的 api-key 选择改为同 caller 下优先最小权限 key（优先 `envs:read` 且无 `*`/写权限），避免误选同 caller 的 `*` 全权限 key；新增 `WLCB_API_KEY_CALLER` 覆盖 wlcb 简写的 caller，wlcb 改为使用 `octopus-scheduler` caller 下的只读 key
 - 集群卡数快照排除 Liqo 虚拟节点：跳过带 `liqo.io/type=virtual-node` 标签的节点（如 hk-001 里的 `gy001`/`sz-lab`/`wlcb001`），不再把虚拟节点卡数计入 total/used（原先 hk-001 虚高 152/256 卡）
 - 修复集群卡数快照桶漂移：`_capacity_loop` 原为「采集后 `sleep(CAPACITY_INTERVAL)`」，而采集本身耗时（`list nodes` + `list pods`，实测约 40s）会叠加到周期上，导致每轮相位漂移、约每 7~8 轮**跳过整个 bucket**（实测 gy-001/hk-001 丢了 09:00 桶）。改为**先睡到下一个整 bucket 边界再采集**（`_next_capacity_sleep`），保证每轮恰好前进一个 bucket；且首轮即对齐，消除启动相位随机导致的错标/跳桶

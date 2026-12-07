@@ -302,11 +302,19 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 - **来源：** Karmada CP 面 ResourceBinding 上的注解
   （`ascend-ci.com/queued-since`、`ascend-ci.com/grant-opened-at`），按
   `(namespace, runner 名)` 与 Pod 记录关联
+- **口径注意（`fed_propagation_duration`）：** 同一 join 键使 runner pod 记录
+  与 `-workflow` 记录都带该字段，两者口径不同——runner pod 记录上是真·
+  Karmada Work 传播延迟；`-workflow` 记录上额外叠加 runner 启动 + job pod
+  创建耗时。统计传播延迟请以 runner pod 记录为准。
 - **字段条件性出现：**
   - `fed_hold_duration`：排队与释放时间戳都存在才有
   - `fed_propagation_duration`：需要 `_pod_created`（新采集的记录起存，历史记录无）
   - `fed_total_queue_duration`：Pod 已开始运行才有（排队中的记录没有）
   - binding 仍在排队（未释放）：只有 `fed_queue_since` 等基础字段，时长字段缺省
+  - binding 存在但从未排队（资源充足直接放行，dispatcher 未 stamp
+    `queued-since`）：`fed_queue_since` 为空串，`fed_released_at` /
+    `fed_released_cluster` 照常出现，时长字段全缺——与直连提交（字段整体
+    缺省）是不同形态，勿当作异常排查
 - **语义注意：** `queued-since` 是 dispatcher **首次观察到** binding 被锁住的
   时刻；dispatcher 停机或冷启动慢的时段会低估 hold 时长（数据库
   `binding_history.first_seen` 可用于识别漏记）。shadow 灰度期 binding 照常被
