@@ -60,12 +60,15 @@ spec:
             - name: data
               mountPath: /var/lib/postgresql/data
           resources:
+            # /dev/shm 的 Memory emptyDir 用量计入容器内存限额，且并行查询的
+            # DSM 段 + work_mem × worker 会叠加内存尖峰；限额过低时 cgroup OOM
+            # 会杀 backend，触发 postmaster 全库 crash recovery（连带所有客户端）
             requests:
               cpu: "200m"
-              memory: "256Mi"
+              memory: "512Mi"
             limits:
               cpu: "1000m"
-              memory: "512Mi"
+              memory: "2Gi"
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "pod_history"]
