@@ -335,9 +335,15 @@ def test_attach_queue_fields_defaults():
     # 直连（无 binding）记录 6 字段全为 ""；命中 binding 时正常赋值——
     # 预铺默认值不挡真正的写值路径。
     ns = _load_server_ns()
+    # 字面量钉死契约：直连断言遍历的是 _FED_FIELDS 自身，元组里拼写
+    # 手滑（如 fed_release_at）时那些断言照样绿——先钉死集合本身。
+    assert set(ns["_FED_FIELDS"]) == {
+        "fed_queue_since", "fed_hold_duration", "fed_released_at",
+        "fed_released_cluster", "fed_propagation_duration",
+        "fed_total_queue_duration",
+    }
     direct = [{"name": "runner-xyz", "_namespace": "arc-runners"}]
     out = ns["_attach_queue_fields"](list(direct))
-    assert len(ns["_FED_FIELDS"]) == 6
     for f in ns["_FED_FIELDS"]:
         assert f in out[0] and out[0][f] == ""
 
@@ -354,10 +360,12 @@ def test_attach_queue_fields_defaults():
         }}
     out2 = ns["_attach_queue_fields"](list(hit))
     assert out2[0]["fed_queue_since"] == "2026-12-03T02:00:00Z"
+    assert out2[0]["fed_released_at"] == "2026-12-03T02:18:40Z"
+    assert out2[0]["fed_released_cluster"] == "gy-004"
     assert out2[0]["fed_hold_duration"] == "18m40s"
     assert out2[0]["fed_propagation_duration"] == "20s"
     assert out2[0]["fed_total_queue_duration"] == "21m10s"
-    print("PASS: fed 字段全量出现（直连全空串，命中赋值）")
+    print("PASS: fed 字段全量出现（直连全空串，命中赋值 6/6）")
 
 
 def _boom_from_bindings(records, bindings):

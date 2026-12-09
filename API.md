@@ -305,6 +305,10 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
   `(namespace, runner 名)` 与 Pod 记录关联
 - **提交路径判别：** `fed_queue_since` 与 `fed_released_at` 均为 `""` = 直连
   提交（或极少数关联降级——服务端日志会有 warning，可区分）
+- **适用范围：** "全量出现"语义保证于本实例直接返回的
+  `/api/v1/envs/history`（含 `/atomgit`）；`/api/v1/envs/history/<cluster>`
+  是远端实例响应的**原样透传**，`fed_*` 形态以远端实例版本为准（滚动升级
+  期或异构远端可能 schema 混杂）
 - **口径注意（`fed_propagation_duration`）：** 同一 join 键使 runner pod 记录
   与 `-workflow` 记录都带该字段，两者口径不同——runner pod 记录上是真·
   Karmada Work 传播延迟；`-workflow` 记录上额外叠加 runner 启动 + job pod
