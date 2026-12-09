@@ -2377,11 +2377,21 @@ def _runner_join_key(rec: dict) -> tuple | None:
     return (ns, name)
 
 
+# fed_* 全量输出字段：所有记录都带这 6 个键，缺省值为空串（与 created_at /
+# wait_duration 的既有缺省语义一致，消费方无 schema 漂移）。直连提交与
+# 关联降级的记录全组为 ""——判据见 API.md。
+_FED_FIELDS = (
+    "fed_queue_since", "fed_hold_duration", "fed_released_at",
+    "fed_released_cluster", "fed_propagation_duration",
+    "fed_total_queue_duration",
+)
+
+
 def _attach_from_bindings(records: list, bindings: dict) -> list:
     """把 binding 时间线合并进 pod 记录（纯函数，可单测）。
 
-    字段只在命中 binding 时附加（fed_ 前缀）：无 binding = 直连提交路径，
-    字段缺省即天然区分。时间轴：
+    只在命中 binding 时写值（fed_ 前缀）；全量铺 "" 由 _attach_queue_fields
+    负责（含直连与降级路径）。时间轴：
       queued_since ─(fed_hold_duration)─ released_at ─(Work 传播)─ pod 创建
                     ─(wait_duration)─ 容器运行
       fed_total_queue_duration = 容器开始运行时刻 − queued_since
@@ -2459,6 +2469,11 @@ def _fetch_bindings(keys: set) -> dict:
 
 
 def _attach_queue_fields(records: list) -> list:
+    # 全量铺 "" 默认值放在 try 之前：无论后续 join 成功、无 binding（直连）
+    # 还是异常降级，字段永远在——"字段不在"只剩一种含义（真·异常路径）。
+    for rec in records:
+        for f in _FED_FIELDS:
+            rec[f] = ""
     # Bug 5 同款兜底：join 路径任何失败（含连接池耗尽——_get_conn 在
     # _fetch_bindings 的 try 外，池满即 PoolError）都不能穿透 query_history
     # → do_GET，否则客户端收到 TCP reset，主查询结果全丢。
@@ -2470,7 +2485,7 @@ def _attach_queue_fields(records: list) -> list:
                 keys.add(key)
         return _attach_from_bindings(records, _fetch_bindings(keys))
     except Exception as e:
-        log.warning(f"fed 字段关联失败（忽略，降级为无 fed_ 字段）: {e}")
+        log.warning(f"fed 字段关联失败（忽略，降级为全空 fed_ 字段）: {e}")
         return records
 
 

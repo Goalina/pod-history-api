@@ -292,8 +292,9 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
     "fed_total_queue_duration": "21m10s"
   }
   ```
-- **说明：** arc-fedsched 联邦排队时间线。直连提交（不经联邦）的 Pod 没有这些
-  字段——字段缺省即区分两种提交路径。时间轴：
+- **说明：** arc-fedsched 联邦排队时间线。6 个字段**全量出现**，缺省值为
+  空串 `""`（与 `created_at` / `wait_duration` 的缺省语义一致，响应 schema
+  稳定）。直连提交（不经联邦）与关联降级的记录全组为 `""`。时间轴：
   ```
   fed_queue_since ─(fed_hold_duration)─ fed_released_at ─(Karmada Work 传播)─ Pod 创建
                   ─(wait_duration)─ 容器运行
@@ -302,24 +303,29 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 - **来源：** Karmada CP 面 ResourceBinding 上的注解
   （`ascend-ci.com/queued-since`、`ascend-ci.com/grant-opened-at`），按
   `(namespace, runner 名)` 与 Pod 记录关联
+- **提交路径判别：** `fed_queue_since` 与 `fed_released_at` 均为 `""` = 直连
+  提交（或极少数关联降级——服务端日志会有 warning，可区分）
+- **适用范围：** "全量出现"语义保证于本实例直接返回的
+  `/api/v1/envs/history`（含 `/atomgit`）；`/api/v1/envs/history/<cluster>`
+  是远端实例响应的**原样透传**，`fed_*` 形态以远端实例版本为准（滚动升级
+  期或异构远端可能 schema 混杂）
 - **口径注意（`fed_propagation_duration`）：** 同一 join 键使 runner pod 记录
   与 `-workflow` 记录都带该字段，两者口径不同——runner pod 记录上是真·
   Karmada Work 传播延迟；`-workflow` 记录上额外叠加 runner 启动 + job pod
   创建耗时。统计传播延迟请以 runner pod 记录为准。
-- **字段条件性出现：**
-  - `fed_hold_duration`：排队与释放时间戳都存在才有
-  - `fed_propagation_duration`：需要 `_pod_created`（新采集的记录起存，历史记录无）
-  - `fed_total_queue_duration`：Pod 已开始运行才有（排队中的记录没有）
-  - binding 仍在排队（未释放）：只有 `fed_queue_since` 等基础字段，时长字段缺省
+- **字段取值条件（不满足时为 `""`，不是字段缺席）：**
+  - `fed_hold_duration`：排队与释放时间戳都存在才有值
+  - `fed_propagation_duration`：需要 `_pod_created`（新采集的记录起存，历史记录为 `""`）
+  - `fed_total_queue_duration`：Pod 已开始运行才有值（排队中的记录为 `""`）
+  - binding 仍在排队（未释放）：基础字段有值，时长字段全为 `""`
   - binding 存在但从未排队（资源充足直接放行，dispatcher 未 stamp
-    `queued-since`）：`fed_queue_since` 为空串，`fed_released_at` /
-    `fed_released_cluster` 照常出现，时长字段全缺——与直连提交（字段整体
-    缺省）是不同形态，勿当作异常排查
+    `queued-since`）：`fed_queue_since` 为 `""` 而 `fed_released_at` /
+    `fed_released_cluster` 有值——与直连（全组 `""`）不同形态，勿当作异常排查
 - **语义注意：** `queued-since` 是 dispatcher **首次观察到** binding 被锁住的
   时刻；dispatcher 停机或冷启动慢的时段会低估 hold 时长（数据库
   `binding_history.first_seen` 可用于识别漏记）。shadow 灰度期 binding 照常被
   stamp/释放，期间数据是切换基线而非正式容量数据。仍在排队（未释放）的记录
-  只有基础字段，时长字段缺省。
+  时长字段为 `""`。
 
 ---
 
