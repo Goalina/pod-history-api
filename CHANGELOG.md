@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ### Added
 - 新增 arc-fed 联邦排队时间线，补齐 Karmada 化后 `wait_duration`（Pod Pending 段）看不见的"资源不足被 hold 在 CP 面 → 分配到集群"排队段：
   - karmada-cp collector（`ER_CROSS_ENRICH_ONLY` 模式）新增 binding-sync 线程：每 `BINDING_SYNC_INTERVAL`（默认 60s）LIST CP 面 `spec.schedulerName=arc-dispatcher` 的 ResourceBinding，按注解 `ascend-ci.com/queued-since` / `grant-opened-at` 提取排队/释放时间戳，UPSERT 新表 `binding_history`（主键 = binding UID；`first_seen` 仅 INSERT 写入，upsert 保留旧值；`released_at` 为空 = 当前排队中）。用 LIST 而非 watch：时间戳在注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。前置：CP 侧专用只读身份 `pod-history-cp-reader`（清单 `rbac/karmada-cp-reader.yaml`：`ephemeralrunners` 与 `resourcebindings` 的 get/list，凭据经 Vault 注入）
-  - 主路由 `GET /api/v1/envs/history` 的 `envs[]` 查询时按 `(namespace, runner 名)` 关联（与 ER 跨写同键；键分批 `IN`，每批 2000 行构造器，避免无分页主路由的巨型 SQL），新增 6 个字段：`fed_queue_since` / `fed_hold_duration`（资源不足 → 分配到集群）/ `fed_released_at` / `fed_released_cluster` / `fed_propagation_duration`（释放 → Pod 创建，Karmada Work 传播延迟）/ `fed_total_queue_duration`（排队开始 → 容器运行，完整口径）。无 binding 的记录（直连提交路径）字段缺省，天然区分；关联失败降级为无字段，不影响主查询
+  - 主路由 `GET /api/v1/envs/history` 的 `envs[]` 查询时按 `(namespace, runner 名)` 关联（与 ER 跨写同键；键分批 `IN`，每批 2000 行构造器，避免无分页主路由的巨型 SQL），新增 6 个字段：`fed_queue_since` / `fed_hold_duration`（资源不足 → 分配到集群）/ `fed_released_at` / `fed_released_cluster` / `fed_propagation_duration`（释放 → Pod 创建，Karmada Work 传播延迟）/ `fed_total_queue_duration`（排队开始 → 容器运行，完整口径）。6 字段**全量出现、缺省值为空串**（与 `created_at` / `wait_duration` 缺省语义一致，schema 稳定无漂移）：直连提交与关联降级全组为 `""`；关联失败降级不影响主查询
   - `pod_history` 新增 `_pod_created` 列（Pod `metadata.creationTimestamp`；`created_at` 存的是 `status.startTime`），使 Work 传播延迟可计算（新采集的记录起存）
   - 语义边界（详见 API.md）：`queued-since` 是 dispatcher 首次观察到 held 的时刻（停机/冷启动时段低估，`first_seen` 可识别漏记）；shadow 灰度期 binding 照常 stamp/释放，期间数据是切换基线而非正式容量数据
   - 保留策略与 `pod_history` 一致（30 天，按 `created_at` 清理，并入每日清理；`created_at` 写入时归一化为 isoformat 与 cutoff 同形态）
@@ -52,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 - 新增 sh-001 / sh-002 集群 collector（Vault key `sh001` / `sh002`），使用只读 ServiceAccount kubeconfig 采集 Pod 与卡数快照
 
 ### Changed
+- `fed_*` 排队字段（本特性未发布前的修订）从"条件性出现"改为**全量出现 + 空串缺省**：与接口既有缺省语义（`created_at` / `wait_duration`）一致，消费方无需处理 schema 漂移；"字段不在"只剩一种含义（异常路径）。直连提交与关联降级全组为 `""`，判别见 API.md"提交路径判别"
 - `/atomgit` 分页**去掉 `total` 字段**：原实现每次请求都跑 `SELECT COUNT(*)` 算总数，需回表扫描全部命中行，在 120 万行表上月份区间要十几秒，且与 `limit` 无关——导致「取 1 条」和「取 1000 条」一样慢。现只做 SQL 层 `LIMIT/OFFSET`，响应为 `count`/`limit`/`offset`/`envs`，翻页以「本页 `count < limit`」判断。主路由行为不变
 - 集群卡数采集改用原始 JSON（`_preload_content=False` + `json.loads`），跳过 kubernetes 客户端逐对象模型反序列化：实测 741 Pod / 8.1MB 的 `list_pod_for_all_namespaces` 从 **~30s（默认反序列化）降到 ~10s**，整轮采集（含 `list_node`）从 30s+ 降到 ~8s，显著减少 CPU 占用与对同进程 watcher/flush 的 GIL 挤压
 - upsert 的 `source` 更新改为：新值为 `unknown` 且旧值非 `unknown` 时保留旧值。避免多机 worker pod 被关联后，进入终态被 watcher 重新提取（`source=unknown`）时把已继承的 `source` 冲掉

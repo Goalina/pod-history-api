@@ -310,7 +310,8 @@ def test_binding_upsert_empty_value_guard():
 def test_attach_queue_fields_guard():
     # 回归 review P2：join 路径失败（含连接池耗尽——_get_conn 在
     # _fetch_bindings 的 try 外）不能穿透 query_history → do_GET 造成
-    # TCP reset；应降级为无 fed_ 字段的原始记录（Bug 5 同款兜底）。
+    # TCP reset；应降级返回原始记录（Bug 5 同款兜底）。降级时 fed_ 字段
+    # 仍全量在场、值为 ""（默认值铺在 try 之前）。
     ns = _load_server_ns()
     recs = [{"name": "runner-abc-workflow", "_namespace": "arc-runners"}]
 
@@ -320,13 +321,43 @@ def test_attach_queue_fields_guard():
     ns["_fetch_bindings"] = _boom
     out = ns["_attach_queue_fields"](list(recs))
     assert out is not None and len(out) == 1
-    assert not any(k.startswith("fed_") for k in out[0])
+    assert all(out[0].get(f) == "" for f in ns["_FED_FIELDS"])
     # _attach_from_bindings 自身失败同样被兜住
     ns["_fetch_bindings"] = lambda keys: {}
     ns["_attach_from_bindings"] = _boom_from_bindings
     out2 = ns["_attach_queue_fields"](list(recs))
-    assert len(out2) == 1 and not any(k.startswith("fed_") for k in out2[0])
-    print("PASS: _attach_queue_fields 兜底（join 失败降级不穿透）")
+    assert len(out2) == 1 and all(out2[0].get(f) == "" for f in ns["_FED_FIELDS"])
+    print("PASS: _attach_queue_fields 兜底（join 失败降级不穿透，字段全空在场）")
+
+
+def test_attach_queue_fields_defaults():
+    # fed_* 全量出现 + 空串缺省（与 created_at/wait_duration 语义一致）：
+    # 直连（无 binding）记录 6 字段全为 ""；命中 binding 时正常赋值——
+    # 预铺默认值不挡真正的写值路径。
+    ns = _load_server_ns()
+    direct = [{"name": "runner-xyz", "_namespace": "arc-runners"}]
+    out = ns["_attach_queue_fields"](list(direct))
+    assert len(ns["_FED_FIELDS"]) == 6
+    for f in ns["_FED_FIELDS"]:
+        assert f in out[0] and out[0][f] == ""
+
+    hit = [{
+        "name": "runner-abc-workflow", "_namespace": "arc-runners",
+        "created_at": "2026-12-03T02:21:10Z",
+        "_pod_created": "2026-12-03T02:19:00Z",
+    }]
+    ns["_fetch_bindings"] = lambda keys: {
+        ("arc-runners", "runner-abc"): {
+            "queued_since": "2026-12-03T02:00:00Z",
+            "released_at": "2026-12-03T02:18:40Z",
+            "released_cluster": "gy-004",
+        }}
+    out2 = ns["_attach_queue_fields"](list(hit))
+    assert out2[0]["fed_queue_since"] == "2026-12-03T02:00:00Z"
+    assert out2[0]["fed_hold_duration"] == "18m40s"
+    assert out2[0]["fed_propagation_duration"] == "20s"
+    assert out2[0]["fed_total_queue_duration"] == "21m10s"
+    print("PASS: fed 字段全量出现（直连全空串，命中赋值）")
 
 
 def _boom_from_bindings(records, bindings):
@@ -366,5 +397,6 @@ if __name__ == "__main__":
     test_binding_created_at_normalized()
     test_binding_upsert_empty_value_guard()
     test_attach_queue_fields_guard()
+    test_attach_queue_fields_defaults()
     test_upsert_sql_shape()
     print("\n全部测试通过")
