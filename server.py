@@ -50,7 +50,8 @@ ER_CROSS_ENRICH_ONLY = os.environ.get("ER_CROSS_ENRICH_ONLY", "").strip().lower(
 
 # ── arc-fed 排队时间线（ResourceBinding 采集，Karmada CP 面）────────────────
 # arc-fedsched 把资源不足的 binding 锁在 CP 面（held），此时任何成员集群都没有
-# Pod，wait_duration 只能覆盖"释放后"的段。binding 上的注解提供排队段：
+# Pod，原 wait_duration 语义（现 pending_duration，纯 Pending 段）只覆盖
+# "释放后"的段。binding 上的注解提供排队段：
 #   ascend-ci.com/queued-since   首次被观察到 held 的时刻（dispatcher 写一次）
 #   ascend-ci.com/grant-opened-at 释放到集群的时刻
 # 采集与 ER 同步同构：周期 LIST（时间戳在注解里是权威的，不需要 watch）。
@@ -2393,8 +2394,9 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
     只在命中 binding 时写值（fed_ 前缀）；全量铺 "" 由 _attach_queue_fields
     负责（含直连与降级路径）。时间轴：
       queued_since ─(fed_hold_duration)─ released_at ─(Work 传播)─ pod 创建
-                    ─(wait_duration)─ 容器运行
+                    ─(pending_duration)─ 容器运行
       fed_total_queue_duration = 容器开始运行时刻 − queued_since
+      （命中且已运行的记录，wait_duration 被覆盖为 fed_total_queue_duration）
     """
     for rec in records:
         key = _runner_join_key(rec)
@@ -2417,8 +2419,14 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
         # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）
         s = parse_iso(rec.get("created_at") or "")
         if q and s:
-            rec["fed_total_queue_duration"] = format_duration(
-                max(0, int((s - q).total_seconds())))
+            total = format_duration(max(0, int((s - q).total_seconds())))
+            rec["fed_total_queue_duration"] = total
+            # 联邦记录的 wait_duration 值升级为总等待（hold + Work 传播 +
+            # Pending）：下游以 wait_duration 统计"等待多久跑起来"时自动
+            # 覆盖此前看不见的联邦排队段。原值（纯 Pending 段）由
+            # pending_duration 承载；仅覆盖查询输出，DB 存原值，语义见
+            # API.md，随时可回退。
+            rec["wait_duration"] = total
     return records
 
 
@@ -2474,6 +2482,11 @@ def _attach_queue_fields(records: list) -> list:
     for rec in records:
         for f in _FED_FIELDS:
             rec[f] = ""
+    # wait_duration 语义拆分：pending_duration 承载原语义（纯 Pending 段，
+    # 全记录统一口径，直连记录上与 wait_duration 同值）；wait_duration 在
+    # 联邦记录上被 _attach_from_bindings 覆盖为总等待。拷贝必须先于覆盖。
+    for rec in records:
+        rec["pending_duration"] = rec.get("wait_duration") or ""
     # Bug 5 同款兜底：join 路径任何失败（含连接池耗尽——_get_conn 在
     # _fetch_bindings 的 try 外，池满即 PoolError）都不能穿透 query_history
     # → do_GET，否则客户端收到 TCP reset，主查询结果全丢。

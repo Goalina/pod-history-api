@@ -52,6 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 - 新增 sh-001 / sh-002 集群 collector（Vault key `sh001` / `sh002`），使用只读 ServiceAccount kubeconfig 采集 Pod 与卡数快照
 
 ### Changed
+- `wait_duration` 语义拆分（联邦排队时间线配套）：**新增 `pending_duration`** 承载原语义（纯 Pending 段 = `status.startTime - Pod 创建时间`，全记录统一口径，直连记录上与 `wait_duration` 同值，集群调度/Pending 性能分析一律读此字段）；联邦命中且已运行的记录 `wait_duration` 值覆盖为总等待（同 `fed_total_queue_duration`，hold + Work 传播 + Pending），下游统计"等待多久跑起来"无需改造即可覆盖联邦排队段。覆盖仅发生在查询输出层，DB 存原值
 - `fed_*` 排队字段（本特性未发布前的修订）从"条件性出现"改为**全量出现 + 空串缺省**：与接口既有缺省语义（`created_at` / `wait_duration`）一致，消费方无需处理 schema 漂移；"字段不在"只剩一种含义（异常路径）。直连提交与关联降级全组为 `""`，判别见 API.md"提交路径判别"
 - `/atomgit` 分页**去掉 `total` 字段**：原实现每次请求都跑 `SELECT COUNT(*)` 算总数，需回表扫描全部命中行，在 120 万行表上月份区间要十几秒，且与 `limit` 无关——导致「取 1 条」和「取 1000 条」一样慢。现只做 SQL 层 `LIMIT/OFFSET`，响应为 `count`/`limit`/`offset`/`envs`，翻页以「本页 `count < limit`」判断。主路由行为不变
 - 集群卡数采集改用原始 JSON（`_preload_content=False` + `json.loads`），跳过 kubernetes 客户端逐对象模型反序列化：实测 741 Pod / 8.1MB 的 `list_pod_for_all_namespaces` 从 **~30s（默认反序列化）降到 ~10s**，整轮采集（含 `list_node`）从 30s+ 降到 ~8s，显著减少 CPU 占用与对同进程 watcher/flush 的 GIL 挤压
