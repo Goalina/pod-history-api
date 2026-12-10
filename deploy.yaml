@@ -254,6 +254,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
 
 ---
 # ── Collector: gy003 (远程集群，Vault 注入 kubeconfig) ─────
@@ -316,6 +325,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -386,6 +404,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -456,6 +483,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -526,6 +562,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -596,6 +641,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -666,6 +720,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -736,6 +799,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -806,6 +878,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -876,6 +957,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -946,6 +1036,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -1016,6 +1115,15 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
@@ -1117,14 +1225,25 @@ spec:
             limits:
               cpu: "2000m"
               memory: "2Gi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
           # 等待 VPN 隧道就绪再启动（否则 k8s 客户端连接会超时重试）
           command: ["/bin/sh", "-c"]
           args:
             - |
               echo "waiting for VPN (tun0)..."
               i=0
+              # 等待期间维持心跳，避免 liveness 探针在 VPN 慢启动窗口误杀
+              touch /tmp/pod-history-heartbeat
               until [ -d /sys/class/net/tun0 ] || [ $i -ge 60 ]; do
-                sleep 5; i=$((i+1))
+                sleep 5; i=$((i+1)); touch /tmp/pod-history-heartbeat
               done
               if [ ! -d /sys/class/net/tun0 ]; then
                 echo "WARNING: tun0 not ready, starting anyway"
@@ -1217,6 +1336,15 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
+          livenessProbe:
+            # 心跳文件新鲜度：所有采集循环每轮 touch（代码侧 _touch_heartbeat）；
+            # 进程整体挂死（如无超时的外部请求卡死主线程）时文件停止更新，
+            # kubelet 自动重启自愈。10 分钟阈值兼容慢启动的初始扫描。
+            exec:
+              command: ["sh", "-c", "find /tmp/pod-history-heartbeat -mmin -10 2>/dev/null | grep -q ."]
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 2
       volumes:
         - name: token-vol
           projected:
