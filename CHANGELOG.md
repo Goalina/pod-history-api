@@ -68,6 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
   - 拿不到迁移锁时校验 `pod_history` 必需列是否齐全：缺列则快速失败重启重试，避免带缺列对外服务；迁移在 autocommit 下逐条提交、非原子，要求所有迁移语句幂等
 
 ### Fixed
+- schema 迁移逐列判断：`_init_db` 先用 `information_schema` 预读现有列（无锁 catalog 读），**只为缺失列执行 `ADD COLUMN`**——原来 schema 不完整时无条件重放全部历史 ALTER，每条 no-op ALTER 也要先拿 ACCESS EXCLUSIVE 锁，繁忙大表上被长查询逐条挡住形成级联锁风暴（2026-12-09 上线实测：5 条语句 × ~90s/条 = 6 分钟全表读写冻结、api BrokenPipe，issue #50）。缺列迁移仍走原有等待路径；迁移列清单与 `_REQUIRED_COLUMNS` 有漂移守卫测试
 - fed 字段关联（`_attach_queue_fields`）整体兜底 try/except（Bug 5 同款）：连接池耗尽时 `_get_conn()` 在 `_fetch_bindings` 的 try 外抛 PoolError，原会穿透 `query_history` → `do_GET` 造成 TCP reset、主查询结果全丢；现在降级为无 `fed_*` 字段的记录并打 warning
 - `binding_history` UPSERT 的 `queued_since` / `released_at` 加空值保护（CASE WHEN 保留旧值，与 `extend_env_comments` 同款）：若某轮 LIST 恰好抓到注解被清空/重写且 binding 随即删除，原会把空值永久落库（时间线丢失，行被误读成"排队中/取消残留"）
 - binding 坏 `created_at`（`creationTimestamp` 不可解析）改为写空串而非保留原文：非 ISO 文本在 TEXT 排序里大于一切时间戳，保留原文会让脏行在同名去重时"最新获胜"、且永不命中 30 天清理；空串两个坑都消掉
