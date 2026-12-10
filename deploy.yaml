@@ -1205,7 +1205,13 @@ spec:
             - name: KUBECONFIG_PATH
               value: "/vault/secrets/karmadacp.yaml"
             - name: RUNNER_SYNC_INTERVAL
-              value: "30"
+              # #54：CP 面 ER 的 job 元数据可见窗口常短于 30s 轮询周期，
+              # 短命（<1min）联邦 job 的 -workflow 记录缺 workflow 字段
+              # （实测缺失率 29%）。10s 轮询后可见窗口 ≥30s 的短命 job 大幅
+              # 命中；<10s 窗口仍会漏，彻底消除需改 watch 事件流（后续）。
+              # 性能（2026-12-10 实测）：单轮 100-400 条 ER 补写 ≈ 20-80ms，
+              # CPU 4m/限额 500m，CP apiserver 负载可忽略。仅改本 deployment。
+              value: "10"
             - name: RETENTION_DAYS
               value: "30"
             - name: DATABASE_URL
