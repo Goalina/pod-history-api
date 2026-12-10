@@ -166,7 +166,15 @@ def _fake_runners():
     }
 
 
+class _FakeProbeOk:
+    def call_api(self, *args, **kwargs):
+        return ({}, 200, {})
+
+
 class FakeCustomApi:
+    # api_client 供 _er_api_present() 的 CRD 探测用（探测返回组存在）
+    api_client = _FakeProbeOk()
+
     def list_cluster_custom_object(self, **kwargs):
         return _fake_runners()
 
