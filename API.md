@@ -235,7 +235,7 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 - **类型：** string（ISO 8601）
 - **示例：** `"2026-07-13T10:00:00+00:00"`
 - **说明：** 容器**开始运行**的时间点，即 Pod 从 Pending 进入 Running 的时刻（`status.startTime`），而非 Pod 对象的创建时间
-- **与 `wait_duration` 的关系：** `wait_duration = created_at - Pod创建时间`
+- **与 `pending_duration` 的关系：** `pending_duration = created_at - Pod创建时间`（`wait_duration` 在联邦记录上被覆盖为总等待，直连记录上与 `pending_duration` 同值）
 - **用途：** `match_mode=created` 依据此字段过滤
 
 ---
@@ -273,8 +273,26 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 
 - **类型：** string
 - **示例：** `"5s"`、`"2m10s"`、`"0s"`
-- **说明：** Pod 从创建到容器开始运行的等待时长，即 Pending 阶段耗时，包含调度等待、镜像拉取、资源分配等
-- **计算：** `status.startTime - metadata.creationTimestamp`
+- **说明：** 任务**开始等到容器开始运行**的等待时长。直连提交（不经联邦）= Pending 阶段耗时（同 `pending_duration`）；联邦提交 = 总等待（hold + Work 传播 + Pending，同 `fed_total_queue_duration`）。用于"任务等了多久才跑起来"的统计
+- **计算：** 直连：`status.startTime - metadata.creationTimestamp`；联邦：`status.startTime - fed_queue_since`
+- **联邦记录值覆盖：** 命中 ResourceBinding 且已开始运行的记录，此字段值同
+  `fed_total_queue_duration`，下游按 `wait_duration` 统计"等待多久跑起来"时
+  自动覆盖此前看不见的联邦排队段。覆盖发生在查询输出层，纯 Pending 原值见
+  `pending_duration`，数据库亦存有原值
+
+---
+
+#### `envs[].pending_duration`
+
+- **类型：** string
+- **示例：** `"5s"`、`"2m10s"`、`"0s"`
+- **说明：** Pod 从创建到容器开始运行的等待时长，即**纯 Pending 阶段**耗时
+  （调度等待、镜像拉取、资源分配等），全记录统一口径、不受提交路径影响——
+  `wait_duration` 的原语义整体迁移至此
+- **计算：** `status.startTime - metadata.creationTimestamp`（即未覆盖前的
+  `wait_duration`）
+- **用途：** 集群调度 / Pending 性能分析一律读此字段；联邦记录的
+  `wait_duration` 已被总等待覆盖，勿再用于该场景
 
 ---
 

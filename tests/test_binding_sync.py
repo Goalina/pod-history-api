@@ -137,7 +137,7 @@ def test_attach_from_bindings():
         },
         # 直连记录（无 binding）：不应被附加任何 fed_ 字段
         {"name": "runner-xyz-workflow", "_namespace": "arc-runners",
-         "created_at": "2026-12-03T02:05:00Z"},
+         "created_at": "2026-12-03T02:05:00Z", "wait_duration": "5s"},
     ]
     ns["_attach_from_bindings"](recs, bindings)
 
@@ -148,9 +148,13 @@ def test_attach_from_bindings():
     assert r["fed_hold_duration"] == "18m40s"        # queued → released
     assert r["fed_propagation_duration"] == "20s"    # released → pod 创建
     assert r["fed_total_queue_duration"] == "21m10s" # queued → 容器运行
+    # 联邦记录的 wait_duration 值覆盖为总等待（fed_total 同值）
+    assert r["wait_duration"] == "21m10s"
 
     d = recs[1]
     assert not any(k.startswith("fed_") for k in d)
+    # 直连记录的 wait_duration 不受影响（纯 Pending 段）
+    assert d["wait_duration"] == "5s"
     print("PASS: _attach_from_bindings 时间轴拼接与直连隔离")
 
     # 仍在排队（released_at 空）+ Pending pod（created_at 空）：只附基础字段
@@ -342,15 +346,20 @@ def test_attach_queue_fields_defaults():
         "fed_released_cluster", "fed_propagation_duration",
         "fed_total_queue_duration",
     }
-    direct = [{"name": "runner-xyz", "_namespace": "arc-runners"}]
+    direct = [{"name": "runner-xyz", "_namespace": "arc-runners",
+               "wait_duration": "5s"}]
     out = ns["_attach_queue_fields"](list(direct))
     for f in ns["_FED_FIELDS"]:
         assert f in out[0] and out[0][f] == ""
+    # 直连记录：pending_duration 承载原语义，wait_duration 不受影响
+    assert out[0]["pending_duration"] == "5s"
+    assert out[0]["wait_duration"] == "5s"
 
     hit = [{
         "name": "runner-abc-workflow", "_namespace": "arc-runners",
         "created_at": "2026-12-03T02:21:10Z",
         "_pod_created": "2026-12-03T02:19:00Z",
+        "wait_duration": "2m10s",
     }]
     ns["_fetch_bindings"] = lambda keys: {
         ("arc-runners", "runner-abc"): {
@@ -365,7 +374,9 @@ def test_attach_queue_fields_defaults():
     assert out2[0]["fed_hold_duration"] == "18m40s"
     assert out2[0]["fed_propagation_duration"] == "20s"
     assert out2[0]["fed_total_queue_duration"] == "21m10s"
-    print("PASS: fed 字段全量出现（直连全空串，命中赋值 6/6）")
+    assert out2[0]["wait_duration"] == "21m10s"  # 联邦覆盖为总等待
+    assert out2[0]["pending_duration"] == "2m10s"  # 原 Pending 值由新字段承载
+    print("PASS: fed 字段全量出现（直连全空串，命中赋值 6/6 + wait/pending 拆分）")
 
 
 def _boom_from_bindings(records, bindings):
