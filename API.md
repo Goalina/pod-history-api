@@ -127,6 +127,7 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
       "ttl_seconds": 9000,
       "duration": "2h30m",
       "wait_duration": "5s",
+      "pending_duration": "5s",
       "groups": {
         "my-namespace": { "device_count": 1 }
       },
@@ -315,7 +316,7 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
   稳定）。直连提交（不经联邦）与关联降级的记录全组为 `""`。时间轴：
   ```
   fed_queue_since ─(fed_hold_duration)─ fed_released_at ─(Karmada Work 传播)─ Pod 创建
-                  ─(wait_duration)─ 容器运行
+                  ─(pending_duration)─ 容器运行
   fed_total_queue_duration = 容器开始运行时刻 − fed_queue_since
   ```
 - **来源：** Karmada CP 面 ResourceBinding 上的注解

@@ -50,7 +50,8 @@ ER_CROSS_ENRICH_ONLY = os.environ.get("ER_CROSS_ENRICH_ONLY", "").strip().lower(
 
 # ── arc-fed 排队时间线（ResourceBinding 采集，Karmada CP 面）────────────────
 # arc-fedsched 把资源不足的 binding 锁在 CP 面（held），此时任何成员集群都没有
-# Pod，wait_duration 只能覆盖"释放后"的段。binding 上的注解提供排队段：
+# Pod，原 wait_duration 语义（现 pending_duration，纯 Pending 段）只覆盖
+# "释放后"的段。binding 上的注解提供排队段：
 #   ascend-ci.com/queued-since   首次被观察到 held 的时刻（dispatcher 写一次）
 #   ascend-ci.com/grant-opened-at 释放到集群的时刻
 # 采集与 ER 同步同构：周期 LIST（时间戳在注解里是权威的，不需要 watch）。
@@ -2393,8 +2394,9 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
     只在命中 binding 时写值（fed_ 前缀）；全量铺 "" 由 _attach_queue_fields
     负责（含直连与降级路径）。时间轴：
       queued_since ─(fed_hold_duration)─ released_at ─(Work 传播)─ pod 创建
-                    ─(wait_duration)─ 容器运行
+                    ─(pending_duration)─ 容器运行
       fed_total_queue_duration = 容器开始运行时刻 − queued_since
+      （命中且已运行的记录，wait_duration 被覆盖为 fed_total_queue_duration）
     """
     for rec in records:
         key = _runner_join_key(rec)
