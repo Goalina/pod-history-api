@@ -456,6 +456,10 @@ _CAPACITY_TABLE_SQL = """
 _CAPACITY_INDEXES_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_cap_time ON cluster_card_snapshot(snapshot_time)",
     "CREATE INDEX IF NOT EXISTS idx_cap_cluster ON cluster_card_snapshot(cluster)",
+    # query_capacity_latest 专用：DISTINCT ON (cluster) ... ORDER BY cluster,
+    # snapshot_time DESC 是混合方向排序，普通 (cluster, snapshot_time) 升序索引
+    # 无法免排序，需显式 DESC 才能走索引取每集群最新一行即停
+    "CREATE INDEX IF NOT EXISTS idx_cap_cluster_time ON cluster_card_snapshot(cluster, snapshot_time DESC)",
 ]
 
 # ── arc-fed 排队时间线（binding_history）──────────────────────────────────
@@ -2614,16 +2618,20 @@ def query_capacity(start_time: datetime, end_time: datetime, cluster_filter: str
 
 
 def query_capacity_latest(cluster_filter: str = None) -> list:
-    """不带时间时：返回每个集群最近一次快照。"""
-    where = "WHERE c.cluster = %s" if cluster_filter else ""
+    """不带时间时：返回每个集群最近一次快照。
+
+    DISTINCT ON + (cluster, snapshot_time DESC) 复合索引：按索引序每集群
+    取最新一行即停。原 JOIN+GROUP BY 要全表扫描 ~10 万宽行（nodes 为大
+    JSON，GB 级 IO，负载下实测 100s+）；语义等价（表主键为
+    (cluster, snapshot_time)，MAX 唯一）。
+    """
+    where = "WHERE cluster = %s" if cluster_filter else ""
     params = [cluster_filter] if cluster_filter else []
     sql = (
-        "SELECT c.cluster, c.snapshot_time, c.total_cards, c.used_cards, c.node_count, c.nodes, c.status, c.error "
-        "FROM cluster_card_snapshot c "
-        "JOIN (SELECT cluster, MAX(snapshot_time) AS t "
-        "FROM cluster_card_snapshot GROUP BY cluster) m "
-        "ON c.cluster = m.cluster AND c.snapshot_time = m.t "
-        + where + " ORDER BY c.cluster"
+        "SELECT DISTINCT ON (cluster) cluster, snapshot_time, total_cards, "
+        "used_cards, node_count, nodes, status, error "
+        "FROM cluster_card_snapshot " + where
+        + " ORDER BY cluster, snapshot_time DESC"
     )
     conn = _get_conn()
     try:
