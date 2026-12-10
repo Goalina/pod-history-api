@@ -161,7 +161,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: api
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           ports:
             - name: http
@@ -236,7 +236,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -296,7 +296,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -366,7 +366,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -436,7 +436,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -506,7 +506,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -576,7 +576,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -646,7 +646,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -716,7 +716,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -786,7 +786,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -856,7 +856,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -926,7 +926,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -996,7 +996,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -1097,7 +1097,7 @@ spec:
             periodSeconds: 30
             failureThreshold: 5
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
@@ -1193,7 +1193,7 @@ spec:
         kubernetes.io/arch: amd64
       containers:
         - name: collector
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261209-1613
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261210-1706
           imagePullPolicy: Always
           env:
             - name: MODE
