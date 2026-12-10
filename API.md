@@ -156,7 +156,13 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
         ]
       },
       "node_ip": "10.0.1.50",
-      "npu_list": ["0", "1"]
+      "npu_list": ["0", "1"],
+      "fed_queue_since": "",
+      "fed_hold_duration": "",
+      "fed_released_at": "",
+      "fed_released_cluster": "",
+      "fed_propagation_duration": "",
+      "fed_total_queue_duration": ""
     }
   ]
 }
@@ -279,7 +285,9 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 - **联邦记录值覆盖：** 命中 ResourceBinding 且已开始运行的记录，此字段值同
   `fed_total_queue_duration`，下游按 `wait_duration` 统计"等待多久跑起来"时
   自动覆盖此前看不见的联邦排队段。覆盖发生在查询输出层，纯 Pending 原值见
-  `pending_duration`，数据库亦存有原值
+  `pending_duration`，数据库亦存有原值。**边界：** `/api/v1/envs/history/<cluster>`
+  代理路由为远端实例响应的原样透传，远端未升级时无此覆盖（也无
+  `pending_duration`），从代理路由统计需注意版本
 
 ---
 
