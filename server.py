@@ -25,6 +25,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
+import urllib3
 from kubernetes import client as k8s_client, config as k8s_config, watch as k8s_watch
 from kubernetes.stream import portforward
 
@@ -102,8 +103,6 @@ def _init_k8s():
             client_configuration=cfg,
         )
         api_client = k8s_client.ApiClient(cfg)
-        _k8s_core = k8s_client.CoreV1Api(api_client)
-        _k8s_custom = k8s_client.CustomObjectsApi(api_client)
         log.info(f"K8s 客户端: {KUBECONFIG_PATH}")
     else:
         try:
@@ -112,8 +111,16 @@ def _init_k8s():
         except k8s_client.ConfigException:
             k8s_config.load_kube_config()
             log.info("K8s 客户端: kubeconfig 文件")
-        _k8s_core = k8s_client.CoreV1Api()
-        _k8s_custom = k8s_client.CustomObjectsApi()
+        api_client = k8s_client.ApiClient()
+    # 客户端级超时（连接池默认，watch 长轮询与所有 list/get 共享）：
+    # 无超时的客户端在集群 API 半开连接上会永久挂死（连接建立后对端消失
+    # 且无 RST，网络故障期表现为 collector 静默丢数）。连接 10s 快速失败；
+    # 单次读 300s 与 watch 的服务端 timeout_seconds=300 对齐，断流由
+    # resourceVersion 断点续传兜底。失败后由各循环按自身周期重试。
+    api_client.rest_client.pool_manager.connection_pool_kw["timeout"] = (
+        urllib3.Timeout(connect=10, read=300))
+    _k8s_core = k8s_client.CoreV1Api(api_client)
+    _k8s_custom = k8s_client.CustomObjectsApi(api_client)
 
 
 if MODE in ("collector", "standalone"):
@@ -361,6 +368,21 @@ def parse_iso(s: str) -> datetime | None:
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# collector 心跳文件：所有采集循环每轮 touch；deploy.yaml 的 liveness 探针
+# 依据其新鲜度判断进程是否整体挂死（主线程卡死时 kubelet 重启自愈）。
+# 文件缺失/超过阈值未更新都算不健康；启动路径（_init_db 成功后）先 touch
+# 一次，为慢启动的初始扫描留出新鲜度窗口。
+_HEARTBEAT_FILE = "/tmp/pod-history-heartbeat"
+
+
+def _touch_heartbeat():
+    try:
+        with open(_HEARTBEAT_FILE, "a"):
+            pass
+    except Exception:
+        pass
 
 
 # ──────────────────────────────────────────────────────────
@@ -705,6 +727,7 @@ def _init_db():
                     unlock.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK_KEY,))
     finally:
         mig.close()
+    _touch_heartbeat()
     log.info(f"PostgreSQL 已连接: {DATABASE_URL.split('@')[-1]}")
 
 
@@ -845,6 +868,7 @@ def _flush_buffer():
 def _flush_loop():
     while True:
         time.sleep(FLUSH_INTERVAL)
+        _touch_heartbeat()
         try:
             _flush_buffer()
         except Exception as e:
@@ -1202,11 +1226,13 @@ def _watch_loop():
                 log.info("Pod watcher 全量连接，开始监听事件 …")
             # 心跳仅在成功建立连接后刷新，确保连接失败时 watchdog 能触发
             _watcher_heartbeat = time.monotonic()
+            _touch_heartbeat()
             for event in w.stream(
                 _k8s_core.list_pod_for_all_namespaces,
                 **kwargs,
             ):
                 _watcher_heartbeat = time.monotonic()
+                _touch_heartbeat()
                 # 持续更新 resourceVersion，断线后可从断点续传
                 rv = event["object"].metadata.resource_version
                 if rv:
@@ -1664,6 +1690,7 @@ def _capacity_loop():
         #    数秒~数十秒）会叠加到周期上，相位逐轮漂移、周期性跳过整个 bucket；
         #  - 若启动后立即采集，首轮相位随机，会产生错标/跳桶（实测 hk-001 丢过桶）。
         time.sleep(_next_capacity_sleep(time.time()))
+        _touch_heartbeat()
         try:
             _collect_capacity()
         except Exception as e:
@@ -2163,6 +2190,7 @@ def _cross_enrich_workflow_pods(runner_map: dict, lower_bounds: dict):
 def _runner_sync_loop():
     while True:
         time.sleep(RUNNER_SYNC_INTERVAL)
+        _touch_heartbeat()
         try:
             _sync_ephemeral_runners()
         except Exception as e:
@@ -2273,6 +2301,7 @@ def _binding_sync_loop():
         return
     while True:
         time.sleep(BINDING_SYNC_INTERVAL)
+        _touch_heartbeat()
         try:
             _sync_resource_bindings()
         except Exception as e:

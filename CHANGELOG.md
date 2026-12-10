@@ -68,6 +68,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
   - 拿不到迁移锁时校验 `pod_history` 必需列是否齐全：缺列则快速失败重启重试，避免带缺列对外服务；迁移在 autocommit 下逐条提交、非原子，要求所有迁移语句幂等
 
 ### Fixed
+- K8s 客户端统一注入超时（connect 10s / read 300s，连接池级）：原客户端无超时，集群 API 半开连接（连接建立后对端消失且无 RST，网络故障期）上会**永久挂死**——表现为 collector 静默丢数（实测 5 个 collector 4.5h 零写入、pod 仍 Running/Ready，#52）。超时后由各采集循环按自身周期重试，网络恢复即自愈；read 300s 与 watch 的服务端 `timeout_seconds=300` 对齐，断流由 resourceVersion 断点续传兜底
+- collector 进程挂死可被检测自愈：新增心跳文件（`_touch_heartbeat`，所有采集循环每轮 touch，`_init_db` 成功后首触为慢启动初始扫描留窗），deploy.yaml 全部 14 个 collector 容器补 `livenessProbe`（exec 探针检查心跳文件 10 分钟新鲜度，挂死 ~11 分钟内 kubelet 重启）；sz-lab 的 VPN 等待 wrapper 同步 touch，避免慢启动误杀（#53）。原 collector 容器**无任何探针**（此前误记为仅有 pg_isready readiness——那是 postgres 的）
 - fed 字段关联（`_attach_queue_fields`）整体兜底 try/except（Bug 5 同款）：连接池耗尽时 `_get_conn()` 在 `_fetch_bindings` 的 try 外抛 PoolError，原会穿透 `query_history` → `do_GET` 造成 TCP reset、主查询结果全丢；现在降级为无 `fed_*` 字段的记录并打 warning
 - `binding_history` UPSERT 的 `queued_since` / `released_at` 加空值保护（CASE WHEN 保留旧值，与 `extend_env_comments` 同款）：若某轮 LIST 恰好抓到注解被清空/重写且 binding 随即删除，原会把空值永久落库（时间线丢失，行被误读成"排队中/取消残留"）
 - binding 坏 `created_at`（`creationTimestamp` 不可解析）改为写空串而非保留原文：非 ISO 文本在 TEXT 排序里大于一切时间戳，保留原文会让脏行在同名去重时"最新获胜"、且永不命中 30 天清理；空串两个坑都消掉
