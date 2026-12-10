@@ -415,17 +415,32 @@ _MIGRATION_LOCK_KEY = 0x706F645F68697374  # 任意固定值
 # 注意：DDL 在 autocommit 连接上逐条提交（见 _init_db），迁移不是原子的。
 # 所有迁移语句必须幂等（目前均为 ADD COLUMN IF NOT EXISTS），中途崩溃下次重跑从头执行；
 # 若未来新增非幂等迁移（如数据回填 UPDATE），需自行保证可重入。
-_MIGRATE_SQL = [
+# (列名, DDL) 配对：_init_db 先用 information_schema 预读现有列（无锁 catalog
+# 读），只为缺失列执行 DDL——ADD COLUMN IF NOT EXISTS 即使列已存在也要先拿
+# ACCESS EXCLUSIVE 锁，繁忙大表上逐条重放 no-op ALTER 会级联锁风暴（缺列
+# 迁移 × 长查询排队，实测 6 分钟全表读写冻结，issue #50）。
+_MIGRATE_COLUMNS = [
     # 加列必须在 _ensure_indexes 之前执行（见 _init_db）；索引由 _ensure_indexes 统一负责
-    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'unknown'",
+    ("source",
+     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'unknown'"),
     # 多机 CI worker pod 识别/关联（LWS、Volcano Job 等）
-    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_kind TEXT DEFAULT ''",
-    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_tokens TEXT DEFAULT ''",
-    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_run_id TEXT DEFAULT ''",
+    ("_worker_kind",
+     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_kind TEXT DEFAULT ''"),
+    ("_worker_tokens",
+     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_tokens TEXT DEFAULT ''"),
+    ("_worker_run_id",
+     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _worker_run_id TEXT DEFAULT ''"),
     # Pod 的 metadata.creationTimestamp（created_at 存的是 status.startTime）：
     # 配合 binding_history.released_at 计算 Karmada Work 传播延迟
-    "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _pod_created TEXT DEFAULT ''",
+    ("_pod_created",
+     "ALTER TABLE pod_history ADD COLUMN IF NOT EXISTS _pod_created TEXT DEFAULT ''"),
 ]
+
+
+def _needed_migrate_sql(existing_columns: set) -> list:
+    """按预读的现有列集，筛出真正需要执行的 ALTER（纯函数，可单测）。"""
+    return [ddl for col, ddl in _MIGRATE_COLUMNS
+            if col not in existing_columns]
 
 # 拿不到迁移锁时用它校验 schema 是否已由其它副本迁移完成，避免带缺列对外服务
 _REQUIRED_COLUMNS = {
@@ -679,10 +694,16 @@ def _init_db():
                     schema_complete = _schema_ready(cur)
                 if not schema_complete:
                     # 表结构 / 加列：失败致命（查询依赖这些列）。此处不设 lock_timeout，
-                    # 与旧行为一致——等待锁而非超时崩溃。
+                    # 与旧行为一致——等待锁而非超时崩溃。只为缺失列执行 ALTER
+                    # （information_schema 预读无锁，避免 no-op ALTER 的全表锁风暴）。
                     with mig.cursor() as ddl:
                         ddl.execute(_CREATE_TABLE_SQL)
-                        for sql in _MIGRATE_SQL:
+                        ddl.execute(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() "
+                            "AND table_name = 'pod_history'")
+                        existing_cols = {row[0] for row in ddl.fetchall()}
+                        for sql in _needed_migrate_sql(existing_cols):
                             ddl.execute(sql)
                     with mig.cursor() as cur:
                         if not _schema_ready(cur):
