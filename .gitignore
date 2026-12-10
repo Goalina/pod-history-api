@@ -5,3 +5,5 @@ __pycache__/
 .env.*
 *.kubeconfig
 kubeconfig*
+.ghcfg/
+.kube/

@@ -2864,10 +2864,14 @@ if __name__ == "__main__":
         threading.Event().wait()
 
     if MODE in ("collector", "standalone"):
+        # watchdog 必须先于初始扫描启动：_initial_scan 的 list_pod_for_all_namespaces
+        # 没有超时，远端集群 API 半开时会永久阻塞主线程。若 watchdog 后启动，此刻进程
+        # 里只剩一个卡在 socket read 的主线程，无任何自愈路径（2026-12-10 事故：5 个
+        # collector 静默 4.5h）。先武装 watchdog，卡死也能在 _WATCHER_IDLE_MAX 内退出重启。
+        threading.Thread(target=_watcher_watchdog, daemon=True, name="watcher-watchdog").start()
         _load_uids_from_db()
         _initial_scan()
         threading.Thread(target=_watch_loop, daemon=True, name="watcher").start()
-        threading.Thread(target=_watcher_watchdog, daemon=True, name="watcher-watchdog").start()
         threading.Thread(target=_flush_loop, daemon=True, name="flush").start()
         threading.Thread(target=_runner_sync_loop, daemon=True, name="runner-sync").start()
         threading.Thread(target=_capacity_loop, daemon=True, name="capacity").start()
