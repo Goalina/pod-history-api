@@ -68,6 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
   - 拿不到迁移锁时校验 `pod_history` 必需列是否齐全：缺列则快速失败重启重试，避免带缺列对外服务；迁移在 autocommit 下逐条提交、非原子，要求所有迁移语句幂等
 
 ### Fixed
+- 容量接口（不带时间）慢查询修复：`query_capacity_latest` 从 `JOIN (GROUP BY cluster)` 改为 `DISTINCT ON (cluster) ... ORDER BY cluster, snapshot_time DESC` + 新增复合索引 `idx_cap_cluster_time (cluster, snapshot_time DESC)`——原计划全表扫描 ~10 万宽行（`nodes` 为大 JSON，单次查询 GB 级 IO，负载下实测 109s、客户端超时产生 BrokenPipe 噪音）；新走索引序每集群取最新一行即停，语义等价（表主键 (cluster, snapshot_time)，MAX 唯一）（#49）
 - fed 字段关联（`_attach_queue_fields`）整体兜底 try/except（Bug 5 同款）：连接池耗尽时 `_get_conn()` 在 `_fetch_bindings` 的 try 外抛 PoolError，原会穿透 `query_history` → `do_GET` 造成 TCP reset、主查询结果全丢；现在降级为无 `fed_*` 字段的记录并打 warning
 - `binding_history` UPSERT 的 `queued_since` / `released_at` 加空值保护（CASE WHEN 保留旧值，与 `extend_env_comments` 同款）：若某轮 LIST 恰好抓到注解被清空/重写且 binding 随即删除，原会把空值永久落库（时间线丢失，行被误读成"排队中/取消残留"）
 - binding 坏 `created_at`（`creationTimestamp` 不可解析）改为写空串而非保留原文：非 ISO 文本在 TEXT 排序里大于一切时间戳，保留原文会让脏行在同名去重时"最新获胜"、且永不命中 30 天清理；空串两个坑都消掉
