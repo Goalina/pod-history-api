@@ -1687,6 +1687,39 @@ def _er_to_info(er) -> dict:
     return {k: v for k, v in info.items() if v}
 
 
+# actions.github.com API 组存在性（缓存探测结果）。纯 AtomGit 集群未装 ARC
+# CRD，list ephemeralrunners 必 404——不缓存会每 30s 刷一条 ERROR 并做无效
+# 轮询（issue #9）。用 API 发现接口探测而非直接吞 list 的 404：权限问题
+# 通常返回 403，发现接口（/apis/<group>/<version>）对认证用户默认开放，
+# 404 即组不存在，语义无歧义；正向结果不缓存，集群后装 CRD 也能自然生效。
+_er_api_missing = False
+
+
+def _er_api_present() -> bool:
+    global _er_api_missing
+    if _er_api_missing:
+        return False
+    if not _k8s_custom:
+        return False
+    try:
+        _k8s_custom.api_client.call_api(
+            "/apis/actions.github.com/v1alpha1", "GET",
+            auth_settings=["BearerToken"], response_type="object")
+        return True
+    except k8s_client.ApiException as e:
+        if e.status == 404:
+            _er_api_missing = True
+            log.info("actions.github.com/v1alpha1 API 组不存在（纯 AtomGit 集群？），"
+                     "跳过 EphemeralRunner 同步（多机 worker 关联不受影响）")
+            return False
+        log.warning(f"探测 actions.github.com/v1alpha1 异常（{e.status}），按组存在处理")
+        return True
+    except Exception:
+        # 探测自身异常（网络不可达等）：按组存在处理，交给后续 list 的
+        # 既有错误路径——探测失败不能反过来禁用 ER 同步
+        return True
+
+
 def _sync_ephemeral_runners():
     """同步 EphemeralRunner 工作流信息到 pod_history（每 RUNNER_SYNC_INTERVAL 秒）。
 
@@ -1696,7 +1729,7 @@ def _sync_ephemeral_runners():
     按 name=<runner>-workflow 推到远端集群的 -workflow 记录（cn12 等 ARC 源集群用）。
     两者共用一次本地 ER list。
     """
-    if not _k8s_custom:
+    if not _k8s_custom or not _er_api_present():
         return
     try:
         runners = _k8s_custom.list_cluster_custom_object(
