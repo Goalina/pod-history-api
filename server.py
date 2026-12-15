@@ -1147,7 +1147,13 @@ def _extract_record(pod) -> dict | None:
                 if extend_env_comments:
                     log.info(f"  EphemeralRunner {runner_name}: job={extend_env_comments.get('job_display_name', '')}")
             except Exception as e:
-                log.debug(f"获取 EphemeralRunner {runner_name} 失败: {e}")
+                if getattr(e, "status", None) == 404:
+                    # ER 已删除：pod 终态事件晚于 CR 删除是常态，不是故障
+                    log.debug(f"获取 EphemeralRunner {runner_name} 失败（已删除）: {e}")
+                else:
+                    # 超时/网络类失败（如 _request_timeout=15 触发）：静默 debug 会
+                    # 让 extend_env_comments 缺字段无迹可寻，至少 warning 可见
+                    log.warning(f"获取 EphemeralRunner {runner_name} 失败: {e}")
 
     worker_kind = _worker_kind(pod)
     if worker_kind == "lws":
@@ -1555,10 +1561,11 @@ def _list_items_raw(api_call, timeout=60, **kwargs) -> list:
     原始 JSON 仅 ~10s），且纯 CPU 占用 GIL，会拖慢同进程 watcher/flush。
 
     timeout：客户端超时秒数，**必须传 int**——kubernetes==31.0.0 的
-    rest.py isinstance 检查只认 int，float 会被静默忽略（超时不生效）。
-    无超时的 LIST 打在半开连接上会永久挂死线程（issue #65：hk-001
-    容量线程卡死 18h）。超时覆盖连接+响应头阶段，异常从 except 正常
-    抛出走重试。
+    rest.py isinstance 检查只认 int，float 会被静默忽略（超时不生效；
+    新版 SDK 已认 float）。无超时的 LIST 打在半开连接上会永久挂死线程
+    （issue #65：hk-001 容量线程卡死 18h）。urllib3.Timeout(total)
+    覆盖连接与读取两个阶段：等不到响应头、或 body 读停滞（单次 recv
+    无数据）超阈值都会抛异常，交给上层 except 走重试。
     """
     resp = api_call(_preload_content=False, _request_timeout=int(timeout), **kwargs)
     return json.loads(resp.read()).get("items", []) or []
@@ -2903,10 +2910,11 @@ if __name__ == "__main__":
         threading.Event().wait()
 
     if MODE in ("collector", "standalone"):
-        # watchdog 必须先于初始扫描启动：_initial_scan 的 list_pod_for_all_namespaces
-        # 没有超时，远端集群 API 半开时会永久阻塞主线程。若 watchdog 后启动，此刻进程
-        # 里只剩一个卡在 socket read 的主线程，无任何自愈路径（2026-12-10 事故：5 个
-        # collector 静默 4.5h）。先武装 watchdog，卡死也能在 _WATCHER_IDLE_MAX 内退出重启。
+        # watchdog 必须先于 DB 加载与初始扫描启动：_initial_scan /
+        # _load_uids_from_db 仍可能长时间阻塞（慢 DB 查询、远端 API 慢），
+        # 虽然现在 K8s LIST 已带 _request_timeout，但 watchdog 是最后一道
+        # 自愈防线——先武装，任何卡死都能在阈值内退出重启（2026-12-10
+        # 事故：5 个 collector 静默 4.5h，#55）。
         threading.Thread(target=_watcher_watchdog, daemon=True, name="watcher-watchdog").start()
         _load_uids_from_db()
         _initial_scan()

@@ -6,10 +6,12 @@
     pytest tests/test_startup_order.py
 
 背景（#55，2026-12-10 事故）：`_initial_scan()` 的 `list_pod_for_all_namespaces()`
-没有超时，远端集群 API 半开时主线程永久阻塞。若 `_watcher_watchdog` 在其后启动，
+曾无超时，远端集群 API 半开时主线程永久阻塞。若 `_watcher_watchdog` 在其后启动，
 此刻进程里只剩一个卡在 socket read 的主线程，无任何自愈路径——5 个 collector 静默
 4.5h。本测试锁住顺序，防止回归。
 
+注：K8s LIST 后来已统一加 `_request_timeout`（#66/#65），但 `_load_uids_from_db`
+（慢 DB 查询）等启动段仍可能长时间阻塞，watchdog 先启动的顺序约束依旧成立。
 `__main__` 块无法直接调用，故做源码级顺序断言（与其它测试的 exec 手法互补）。
 """
 import os

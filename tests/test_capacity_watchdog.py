@@ -11,6 +11,7 @@ try/except 接不住"永不返回"，只能靠 (1) _request_timeout 让挂死变
 """
 import json
 import os
+import re
 import threading
 import time
 
@@ -32,10 +33,10 @@ def _load_server_ns():
 _NS = _load_server_ns()
 
 # 测试用 KeyboardInterrupt 打断 _capacity_loop 的第二轮（该异常不被
-# except Exception 捕获、会穿出线程）；默认 excepthook 会打整屏 traceback，
-# 这里换成一行提示。
-_orig_excepthook = threading.excepthook
-threading.excepthook = lambda args: print(f"  (预期中断: {args.exc_type.__name__})")
+# except Exception 捕获、会穿出线程）。默认 excepthook 会打整屏 traceback，
+# 这里只在需要的那两个测试里临时替换、finally 恢复（避免泄漏到同进程
+# 其它测试文件）。
+_QUIET_EXCEPTHOOK = lambda args: print(f"  (预期中断: {args.exc_type.__name__})")
 
 
 # ─── 1. _list_items_raw 传 int 超时 ─────────────────────────
@@ -124,10 +125,9 @@ def test_watchdog_check_stale_watcher():
 
 # ─── 3. 容量循环刷新心跳 ───────────────────────────────────
 
-def test_capacity_loop_refreshes_heartbeat():
-    """一轮采集后心跳必须刷新——挂死时心跳停更正是 watchdog 的检出信号。"""
-    now = time.monotonic()
-    _NS["_capacity_heartbeat"] = now - 99999  # 先置为陈旧
+def _run_one_capacity_round(fake_collect):
+    """跑一轮 _capacity_loop（第二轮睡前用 KeyboardInterrupt 打断），返回线程。"""
+    _NS["_capacity_heartbeat"] = time.monotonic() - 99999  # 先置为陈旧
     calls = {"n": 0}
 
     def fake_next_sleep(_now):
@@ -138,11 +138,22 @@ def test_capacity_loop_refreshes_heartbeat():
         return 0
 
     _NS["_next_capacity_sleep"] = fake_next_sleep
-    _NS["_collect_capacity"] = lambda: None
+    _NS["_collect_capacity"] = fake_collect
 
-    t = threading.Thread(target=_NS["_capacity_loop"], daemon=True)
-    t.start()
-    t.join(timeout=5)
+    _orig = threading.excepthook
+    threading.excepthook = _QUIET_EXCEPTHOOK
+    try:
+        t = threading.Thread(target=_NS["_capacity_loop"], daemon=True)
+        t.start()
+        t.join(timeout=5)
+    finally:
+        threading.excepthook = _orig
+    return t
+
+
+def test_capacity_loop_refreshes_heartbeat():
+    """一轮采集后心跳必须刷新——挂死时心跳停更正是 watchdog 的检出信号。"""
+    t = _run_one_capacity_round(lambda: None)
     assert not t.is_alive(), "_capacity_loop 未在第二轮前退出"
     # 心跳已被本轮刷新
     assert time.monotonic() - _NS["_capacity_heartbeat"] < 60
@@ -150,27 +161,62 @@ def test_capacity_loop_refreshes_heartbeat():
 
 def test_capacity_loop_refreshes_heartbeat_even_on_error():
     """采集抛异常时心跳同样要刷新（异常路径不是挂死）。"""
-    now = time.monotonic()
-    _NS["_capacity_heartbeat"] = now - 99999
-    calls = {"n": 0}
-
-    def fake_next_sleep(_now):
-        calls["n"] += 1
-        if calls["n"] > 1:
-            raise KeyboardInterrupt
-        return 0
-
     def boom():
         raise RuntimeError("采集失败")
 
-    _NS["_next_capacity_sleep"] = fake_next_sleep
-    _NS["_collect_capacity"] = boom
-
-    t = threading.Thread(target=_NS["_capacity_loop"], daemon=True)
-    t.start()
-    t.join(timeout=5)
+    t = _run_one_capacity_round(boom)
     assert not t.is_alive()
     assert time.monotonic() - _NS["_capacity_heartbeat"] < 60
+
+
+# ─── 4. 超时值随 CAPACITY_INTERVAL env 联动 ────────────────
+
+def test_capacity_idle_max_follows_env_interval():
+    """CAPACITY_INTERVAL 被 env 覆盖时阈值公式同样成立（独立命名空间重载）。"""
+    orig = os.environ.get("CAPACITY_INTERVAL")
+    os.environ["CAPACITY_INTERVAL"] = "60"
+    try:
+        ns2 = _load_server_ns()
+        assert ns2["_CAPACITY_BUCKET"] == 60
+        assert ns2["_CAPACITY_IDLE_MAX"] == 2 * 60 + 120
+    finally:
+        if orig is None:
+            os.environ.pop("CAPACITY_INTERVAL", None)
+        else:
+            os.environ["CAPACITY_INTERVAL"] = orig
+
+
+# ─── 5. 源码级锁：所有 K8s LIST/GET 调用点必须带超时 ─────────
+
+def _func_source(name):
+    """从 server.py 源码中切出函数体（到下一个顶层 def 为止）。"""
+    src = open(_SERVER_PY, encoding="utf-8").read()
+    m = re.search(rf"^def {name}\(.*?(?=^def |\Z)", src, re.M | re.S)
+    assert m, f"未找到函数 {name}"
+    return m.group(0)
+
+
+def test_all_k8s_call_sites_have_timeout():
+    """回归锁：无超时调用点曾把线程挂死 18h（#65），防止新增/改动时退化。
+
+    _collect_capacity 走 _list_items_raw（默认 60s），不直接传 _request_timeout，
+    由下方专项断言单独锁。
+    """
+    for fn in ("_reconcile", "_initial_scan",
+               "_sync_ephemeral_runners", "_sync_remote_workflow_pods",
+               "_sync_resource_bindings"):
+        body = _func_source(fn)
+        assert "_request_timeout" in body, f"{fn} 存在无超时的 K8s 调用"
+    assert "_list_items_raw(_k8s_core.list_node)" in _func_source("_collect_capacity")
+    assert "_list_items_raw(_k8s_core.list_pod_for_all_namespaces)" in _func_source("_collect_capacity")
+
+
+def test_extract_record_er_get_has_timeout_and_graded_log():
+    """单点 get 15s 超时 + 404/非 404 分级日志（超时不再静默吞在 debug）。"""
+    body = _func_source("_extract_record")
+    assert "_request_timeout=15" in body
+    assert 'getattr(e, "status", None) == 404' in body
+    assert "log.warning" in body
 
 
 if __name__ == "__main__":
