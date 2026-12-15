@@ -10,6 +10,7 @@
 | `GET /api/v1/envs/history/atomgit` | **仅 AtomGit CI**（`source=atomgit-action`）拉起的 Pod | ✅ `limit`/`offset` 分页 | 只关心 AtomGit CI 任务、数据量大需翻页 |
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
 | `GET /api/v1/clusters/capacity` | 各集群加速卡 **总/已用/可用**（含节点级明细） | ❌ | 集群卡数总览与趋势 |
+| `GET /api/v1/pod/events` | **Pod Event 归档**（白名单 Pod 的 OOMKilled / FailedScheduling 等） | ✅ `limit`/`offset` | 排障：为什么排队 / 被杀 / 起不来 |
 | `GET /api/v1/health` | 健康检查 | — | 探活 |
 
 两个路由共享同一套过滤参数（`start_time` / `end_time` / `match_mode` / `status` / `name_prefix` / `cluster`），下方「请求参数」章节通用。差异仅两点：
@@ -691,4 +692,81 @@ curl "https://pod-history-api.test.osinfra.cn/api/v1/clusters/capacity?cluster=h
 # 3) 单集群某时间段（每 5 分钟一条）
 curl "https://pod-history-api.test.osinfra.cn/api/v1/clusters/capacity?\
 cluster=hk-001&start_time=2026-09-30T00:00:00Z&end_time=2026-09-30T06:00:00Z"
+```
+
+## `GET /api/v1/pod/events`
+
+查询归档的 Pod Event（`event_history`）。只归档白名单 Pod 名（默认
+`^\d+-pod$`、`^lease-env-`，即 Karmada 创建的 `<任务ID>-pod` 与租约 Pod）；
+**没有返回事件不代表没发生过事件**，可能只是该 Pod 不在白名单内。
+
+### 请求参数
+
+| 参数 | 必填 | 说明 |
+|------|:---:|------|
+| `env_id` | 否 | Pod UID，精确匹配（推荐；Pod 名会被复用） |
+| `name` | 否 | Pod 名，精确匹配 |
+| `namespace` | 否 | 命名空间，精确匹配 |
+| `cluster` | 否 | 集群过滤（同名 Pod 跨集群时必带） |
+| `start_time` / `end_time` | 否 | UTC ISO 8601，**需同时提供**；都不传 = 最近 `EVENT_RETENTION_DAYS`（默认 30）天。支持 `Z` 与 `+08:00`，服务端统一归一化到 UTC |
+| `match_mode` | 否 | `overlap`（默认，窗口内发生过或仍在更新）/ `first`（首次出现）/ `last`（最后更新） |
+| `limit` | 否 | 默认 200，范围 1~5000 |
+| `offset` | 否 | 默认 0 |
+
+`SKIP_NS`（`kube-system` / `kube-public` / `kube-node-lease` / `arc-history` /
+`arc-systems`）固定排除。
+
+### 响应
+
+```json
+{
+  "count": 1,
+  "limit": 200,
+  "offset": 0,
+  "events": [
+    {
+      "cluster": "karmada-cp",
+      "namespace": "arc-fedsched",
+      "name": "1582337754756571143-pod",
+      "env_id": "8de0c2ad-9340-422a-a8c8-46cf1a9416ec",
+      "type": "Warning",
+      "reason": "FailedScheduling",
+      "message": "0/120 nodes are available: ...",
+      "count": 17,
+      "first_seen": "2026-12-14T10:00:00+00:00",
+      "last_seen": "2026-12-14T10:05:30+00:00"
+    }
+  ]
+}
+```
+
+排序固定 `last_seen DESC, event_key`（同 `last_seen` 时不加 tiebreak 会让
+`LIMIT/OFFSET` 翻页重复或丢行）。
+
+> 不提供总数 `COUNT(*)`：与 `/atomgit` 一样，`count` 是**本页条数**。
+
+### 错误响应
+
+| HTTP | 触发条件 |
+|---|---|
+| `400` | 只提供 `start_time`/`end_time` 之一、时间格式非法、`start_time > end_time`、`match_mode` 非法、`limit`/`offset` 非整数或越界 |
+| `404` | 路径不存在 |
+
+错误体固定为 `{"error": "...", "count": 0, "events": []}`（与 `/envs/history`
+的 `envs` 键区分）。
+
+### 请求示例
+
+```bash
+# 1) 最近 30 天（默认窗口）
+curl "https://pod-history-api.test.osinfra.cn/api/v1/pod/events?name=1582337754756571143-pod"
+
+# 2) 按 Pod UID 查（Pod 名会被复用，优先用 env_id）
+curl "https://pod-history-api.test.osinfra.cn/api/v1/pod/events?\
+env_id=8de0c2ad-9340-422a-a8c8-46cf1a9416ec"
+
+# 3) 时间窗 + 翻页
+curl "https://pod-history-api.test.osinfra.cn/api/v1/pod/events?\
+start_time=2026-12-14T00:00:00Z&end_time=2026-12-15T00:00:00Z&\
+cluster=karmada-cp&match_mode=overlap&limit=100&offset=0"
 ```

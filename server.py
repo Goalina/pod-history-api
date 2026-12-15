@@ -64,6 +64,19 @@ ANN_GRANT_OPENED_AT = "ascend-ci.com/grant-opened-at"
 CAPACITY_INTERVAL = int(os.environ.get("CAPACITY_INTERVAL", "300"))
 _CAPACITY_BUCKET  = CAPACITY_INTERVAL
 
+# ── Pod Event 归档（event_history）────────────────────────────────────────
+# 周期全量 LIST，不用 watch：Event 独立于 Pod、默认 TTL 1h，level-triggered
+# 轮询已足够；代价是停机超过 TTL 会永久丢数（文档与告警需写明）。
+# 只归档白名单 Pod 名（默认 Karmada 创建的 `<任务ID>-pod` 与 lease-env 租约
+# Pod），其余条数只参与 LIST/解析、不落库。
+EVENT_RETENTION_DAYS    = int(os.environ.get("EVENT_RETENTION_DAYS", "30"))
+EVENT_SYNC_INTERVAL     = int(os.environ.get("EVENT_SYNC_INTERVAL", "300"))
+EVENT_ROUND_TIMEOUT     = int(os.environ.get("EVENT_ROUND_TIMEOUT", "600"))
+EVENT_PAGE_LIMIT        = int(os.environ.get("EVENT_PAGE_LIMIT", "500"))
+EVENT_POD_NAME_PATTERNS = os.environ.get(
+    "EVENT_POD_NAME_PATTERNS", r"^\d+-pod$,^lease-env-"
+) or ""
+
 SKIP_NS = {
     "kube-system", "kube-public", "kube-node-lease",
     "arc-history", "arc-systems",
@@ -411,6 +424,8 @@ _INDEXES = [
 # 迁移用 session 级 advisory lock：多副本并发启动时只允许一个执行 DDL，
 # 避免并发 CREATE INDEX 触发死锁 / duplicate key 并留下无效索引。
 _MIGRATION_LOCK_KEY = 0x706F645F68697374  # 任意固定值
+# 历史清理互斥：全局 DELETE 不按 cluster 过滤，多副本只允许一个进程执行
+_CLEANUP_LOCK_KEY   = 0x706F645F636C6E
 
 # 注意：DDL 在 autocommit 连接上逐条提交（见 _init_db），迁移不是原子的。
 # 所有迁移语句必须幂等（目前均为 ADD COLUMN IF NOT EXISTS），中途崩溃下次重跑从头执行；
@@ -509,6 +524,68 @@ _BINDING_UPSERT_SQL = """
         released_cluster = EXCLUDED.released_cluster,
         created_at = EXCLUDED.created_at,
         first_seen = binding_history.first_seen,
+        _updated_at = EXCLUDED._updated_at
+"""
+
+# ── Pod Event 归档（event_history）────────────────────────────────────────
+# event_key = Event UID（跨集群唯一）；无 UID 时回退 cluster|ns|name|reason|first_seen。
+# 时间列沿用仓库现有 TEXT ISO 8601 UTC 口径；TEXT 排序承担 GREATEST / 窗口比较 /
+# cleanup cutoff 三处语义，写入前必须归一成 +00:00。
+_EVENT_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS event_history (
+        event_key   TEXT PRIMARY KEY,
+        cluster     TEXT NOT NULL,
+        namespace   TEXT,
+        name        TEXT NOT NULL,
+        env_id      TEXT,
+        type        TEXT,
+        reason      TEXT,
+        message     TEXT,
+        count       INTEGER NOT NULL DEFAULT 1,
+        first_seen  TEXT NOT NULL,
+        last_seen   TEXT NOT NULL,
+        _updated_at TEXT NOT NULL
+    ) WITH (
+        autovacuum_vacuum_scale_factor  = 0.02,
+        autovacuum_analyze_scale_factor = 0.01
+    )
+"""
+
+_EVENT_INDEXES_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_event_env ON event_history(env_id, last_seen DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_event_name ON event_history(name, last_seen DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_event_cluster ON event_history(cluster, last_seen DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_event_last ON event_history(last_seen)",
+]
+
+# CREATE TABLE IF NOT EXISTS ... WITH (...) 对已存在的表不会重设参数
+_EVENT_ALTER_SQL = (
+    "ALTER TABLE event_history SET ("
+    "autovacuum_vacuum_scale_factor = 0.02, "
+    "autovacuum_analyze_scale_factor = 0.01)"
+)
+
+_EVENT_REQUIRED_COLUMNS = {
+    "event_key", "cluster", "namespace", "name", "env_id", "type", "reason",
+    "message", "count", "first_seen", "last_seen", "_updated_at",
+}
+
+_EVENT_UPSERT_SQL = """
+    INSERT INTO event_history
+        (event_key, cluster, namespace, name, env_id, type, reason, message,
+         count, first_seen, last_seen, _updated_at)
+    VALUES %s
+    ON CONFLICT (event_key) DO UPDATE SET
+        cluster = EXCLUDED.cluster,
+        namespace = EXCLUDED.namespace,
+        name = EXCLUDED.name,
+        env_id = EXCLUDED.env_id,
+        type = EXCLUDED.type,
+        reason = EXCLUDED.reason,
+        message = EXCLUDED.message,
+        count = GREATEST(event_history.count, EXCLUDED.count),
+        first_seen = event_history.first_seen,
+        last_seen = GREATEST(event_history.last_seen, EXCLUDED.last_seen),
         _updated_at = EXCLUDED._updated_at
 """
 
@@ -648,6 +725,15 @@ def _schema_ready(cur) -> bool:
     )
     return cur.fetchone()[0] == len(_REQUIRED_COLUMNS)
 
+def _event_schema_ready(cur) -> bool:
+    """event_history 是否已存在且具备所有必需列（新表，缺失要快速失败重启重试）。"""
+    cur.execute(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_name = 'event_history' AND column_name = ANY(%s)",
+        (list(_EVENT_REQUIRED_COLUMNS),),
+    )
+    return cur.fetchone()[0] == len(_EVENT_REQUIRED_COLUMNS)
+
 
 def _init_db():
     global _pool
@@ -666,7 +752,7 @@ def _init_db():
             # 不能盲目跳过：先校验列是否齐全，缺列则快速失败让 K8s 重启重试，
             # 避免带着缺列的 schema 对外服务。
             with mig.cursor() as cur:
-                ready = _schema_ready(cur)
+                ready = _schema_ready(cur) and _event_schema_ready(cur)
             if not ready:
                 raise RuntimeError("获取迁移锁超时且 schema 不完整，重启重试")
             log.warning("获取迁移锁超时，schema 已就绪，跳过本次迁移（索引由其它副本构建）")
@@ -700,6 +786,16 @@ def _init_db():
                     bind_cur.execute(_BINDING_TABLE_SQL)
                     for sql in _BINDING_INDEXES_SQL:
                         bind_cur.execute(sql)
+                # Pod Event 归档表（新表，同上；autovacuum 参数单独 ALTER，
+                # CREATE TABLE ... WITH 对已存在的表不生效）
+                with mig.cursor() as evt_cur:
+                    evt_cur.execute(_EVENT_TABLE_SQL)
+                    evt_cur.execute(_EVENT_ALTER_SQL)
+                    for sql in _EVENT_INDEXES_SQL:
+                        evt_cur.execute(sql)
+                with mig.cursor() as cur:
+                    if not _event_schema_ready(cur):
+                        raise RuntimeError("event_history 建表后仍不完整")
             finally:
                 with mig.cursor() as unlock:
                     unlock.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK_KEY,))
@@ -731,6 +827,9 @@ _last_resource_version   = None  # 断点续传：上次成功处理的 resource
 # ——watchdog 此前只盯 watcher 心跳，容量线程没有心跳、挂死不告警。
 _CAPACITY_IDLE_MAX        = 2 * _CAPACITY_BUCKET + 120
 _capacity_heartbeat       = time.monotonic()
+# Event 采集线程：LIST 打在半开连接上会无限阻塞且不抛异常，只能靠心跳缺席检出
+_EVENT_IDLE_MAX           = 2 * EVENT_SYNC_INTERVAL + 120
+_event_heartbeat          = time.monotonic()
 
 
 def _load_uids_from_db():
@@ -1327,6 +1426,9 @@ def _watchdog_check(now: float) -> tuple | None:
     cap_idle = now - _capacity_heartbeat
     if cap_idle > _CAPACITY_IDLE_MAX:
         return "capacity", cap_idle
+    evt_idle = now - _event_heartbeat
+    if evt_idle > _EVENT_IDLE_MAX:
+        return "event", evt_idle
     return None
 
 
@@ -1539,15 +1641,74 @@ def _cleanup_old_history():
         return
     _put_conn(conn)
 
+def _cleanup_old_events(cutoff_iso: str) -> int:
+    """分批删除过期 Event：百万行级的表不能一条 DELETE 全扫（长事务 + bloat 尖峰）。
+
+    每批 10,000 行独立 commit，循环到不足一批为止；返回总删除行数。
+    """
+    total = 0
+    conn = _get_conn()
+    try:
+        while True:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM event_history WHERE ctid IN "
+                    "(SELECT ctid FROM event_history WHERE last_seen < %s LIMIT 10000)",
+                    (cutoff_iso,),
+                )
+                deleted = cur.rowcount
+            conn.commit()
+            total += deleted
+            if deleted < 10000:
+                break
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    _put_conn(conn)
+    return total
+
 
 def _cleanup_loop():
     while True:
-        time.sleep(86400)
-        log.info("开始清理过期历史 …")
+        # 启动后立即跑一次：旧实现首轮 sleep(86400)，deploy 滚动更新频繁时
+        # Pod 活不到 24h，等于清理永远不执行（表只增不减）。
+        # 清理是全局 DELETE（不按 cluster 过滤），多副本里只允许一个执行：
+        # 用 session 级 advisory lock 抢占，拿不到就跳过本轮。
+        conn = _get_conn()
+        got = False
         try:
-            _cleanup_old_history()
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (_CLEANUP_LOCK_KEY,))
+                got = bool(cur.fetchone()[0])
+            conn.commit()
+            if got:
+                log.info("开始清理过期历史 …")
+                _cleanup_old_history()
+                cutoff = (now_utc() - timedelta(days=EVENT_RETENTION_DAYS)).isoformat()
+                deleted = _cleanup_old_events(cutoff)
+                if deleted:
+                    log.info(f"清理 event_history: {deleted} 条（{cutoff} 之前）")
+            else:
+                log.info("其它进程正在清理历史，本轮跳过")
         except Exception as e:
             log.error(f"清理历史时出错: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        finally:
+            if got:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT pg_advisory_unlock(%s)", (_CLEANUP_LOCK_KEY,))
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            _put_conn(conn)
+        time.sleep(6 * 3600)
 
 
 # ──────────────────────────────────────────────────────────
@@ -1710,6 +1871,194 @@ def _capacity_loop():
         except Exception as e:
             log.error(f"[容量] 循环异常: {e}")
         _capacity_heartbeat = time.monotonic()
+
+# ──────────────────────────────────────────────────────────
+# Pod Event 归档（周期全量 LIST + 白名单 + 增量 upsert）
+# ──────────────────────────────────────────────────────────
+
+def _compile_event_patterns(spec: str) -> list:
+    """白名单正则：逗号分隔，非法正则启动即失败（静默漏采比启动失败更贵）。"""
+    patterns = []
+    for part in (p.strip() for p in (spec or "").split(",")):
+        if not part:
+            continue
+        try:
+            patterns.append(re.compile(part))
+        except re.error as e:
+            raise RuntimeError(f"EVENT_POD_NAME_PATTERNS 正则不合法 {part!r}: {e}")
+    if not patterns:
+        raise RuntimeError("EVENT_POD_NAME_PATTERNS 不能为空（至少一条正则）")
+    return patterns
+
+_EVENT_PATTERNS = _compile_event_patterns(EVENT_POD_NAME_PATTERNS)
+
+# 已写入库的状态：event_key -> (count, last_seen)。只与「已写」比较，跳过的行
+# 不推进，下一轮累计到阈值再写；commit 成功后才更新，写失败保持旧值重试。
+_event_written: dict = {}
+
+def _event_ts(value) -> str | None:
+    """Event 时间戳 → UTC ISO（+00:00）；空值 / 零值 / 非法一律 None。
+
+    K8s 老字段给 RFC3339 `Z`，新 clientset 的 eventTime 带微秒；`0001-01-01`
+    零值必须丢弃，否则会产生永远命中任意窗口、cleanup 清不掉的行。
+    """
+    if not value or not isinstance(value, str):
+        return None
+    dt = parse_iso(value)
+    if dt is None or dt.year < 1970:
+        return None
+    return dt.astimezone(timezone.utc).isoformat()
+
+def _event_record(ev: dict, cluster: str) -> dict | None:
+    """Event 对象 → 落库记录；非 Pod / 跳过 ns / 不在白名单 / 无时间戳返回 None。"""
+    io = ev.get("involvedObject") or {}
+    if (io.get("kind") or "Pod") != "Pod":
+        return None
+    name = io.get("name") or ""
+    ns = io.get("namespace") or ""
+    if not name or ns in SKIP_NS:
+        return None
+    if not any(p.match(name) for p in _EVENT_PATTERNS):
+        return None
+
+    meta = ev.get("metadata") or {}
+    series = ev.get("series") or {}
+    first = (_event_ts(ev.get("firstTimestamp"))
+             or _event_ts(ev.get("eventTime"))
+             or _event_ts(series.get("lastObservedTime"))
+             or _event_ts(meta.get("creationTimestamp")))
+    candidates = [t for t in (
+        _event_ts(ev.get("lastTimestamp")),
+        _event_ts(series.get("lastObservedTime")),
+        _event_ts(ev.get("eventTime")),
+        _event_ts(meta.get("creationTimestamp")),
+    ) if t]
+    last = max(candidates) if candidates else first
+    if not first or not last:
+        return None
+    if last < first:
+        last = first
+
+    try:
+        count = max(1, int(ev.get("count") or series.get("count") or 1))
+    except (TypeError, ValueError):
+        count = 1
+
+    event_key = meta.get("uid") or "|".join(
+        (cluster, ns, name, ev.get("reason") or "", first)
+    )
+    return {
+        "event_key":   event_key,
+        "cluster":     cluster,
+        "namespace":   ns,
+        "name":        name,
+        "env_id":      io.get("uid") or "",
+        "type":        ev.get("type") or "",
+        "reason":      ev.get("reason") or "",
+        "message":     (ev.get("message") or "")[:500],
+        "count":       count,
+        "first_seen":  first,
+        "last_seen":   last,
+        "_updated_at": now_utc().isoformat(),
+    }
+
+def _event_page(api, cont: str) -> tuple:
+    """取一页 Event（原始 JSON），返回 (items, 下一页 continue)。
+
+    continue token 绑定当轮的 resourceVersion：**轮内一致**，跨轮才不是快照。
+    410（token 过期）由调用方整轮重来，不续拼半份数据。
+    """
+    resp = api.list_event_for_all_namespaces(
+        field_selector="involvedObject.kind=Pod",
+        limit=EVENT_PAGE_LIMIT,
+        _continue=cont or None,
+        _preload_content=False,
+        _request_timeout=(5, 30),
+    )
+    try:
+        data = json.loads(resp.read())
+    finally:
+        # 必须显式释放：一轮 50+ 页连续调用会耗尽 urllib3 连接池，
+        # 表现为线程静默卡死（#52 / #65 同类）。
+        resp.release_conn()
+    return (data.get("items") or []), ((data.get("metadata") or {}).get("continue") or "")
+
+def _event_upsert(records: list):
+    rows = [
+        (r["event_key"], r["cluster"], r["namespace"], r["name"], r["env_id"],
+         r["type"], r["reason"], r["message"], r["count"],
+         r["first_seen"], r["last_seen"], r["_updated_at"])
+        for r in records
+    ]
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, _EVENT_UPSERT_SQL, rows, page_size=500)
+        conn.commit()
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    else:
+        _put_conn(conn)
+
+def _event_sync_once():
+    """一轮全量 LIST → 白名单 → 阈值 diff → upsert；任一分页失败整轮作废。"""
+    started = time.monotonic()
+    deadline = started + EVENT_ROUND_TIMEOUT
+    seen, pending = set(), []
+    total = skipped = 0
+    cont = ""
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Event LIST 整轮超过 {EVENT_ROUND_TIMEOUT}s")
+        items, cont = _event_page(_k8s_core, cont)
+        for ev in items:
+            total += 1
+            rec = _event_record(ev, CLUSTER_ID)
+            if rec is None:
+                skipped += 1
+                continue
+            seen.add(rec["event_key"])
+            prev = _event_written.get(rec["event_key"])
+            if prev and rec["count"] == prev[0]:
+                prev_last = parse_iso(prev[1])
+                if prev_last and (
+                    parse_iso(rec["last_seen"]) - prev_last
+                ).total_seconds() < EVENT_SYNC_INTERVAL:
+                    continue
+            pending.append(rec)
+        if not cont:
+            break
+
+    if pending:
+        _event_upsert(pending)          # 成功才推进「已写」状态
+        for rec in pending:
+            _event_written[rec["event_key"]] = (rec["count"], rec["last_seen"])
+
+    # commit 之后、整轮成功才驱逐：否则 1h TTL 后 key 只增不减
+    for key in [k for k in _event_written if k not in seen]:
+        _event_written.pop(key, None)
+
+    log.info(
+        f"[Event] {CLUSTER_ID or 'local'}: 匹配 {len(seen)} 条 / 跳过 {skipped} 条, "
+        f"写入 {len(pending)} 条, 共 {total} 条, {time.monotonic() - started:.1f}s"
+    )
+
+def _event_sync_loop():
+    global _event_heartbeat
+    while True:
+        try:
+            _event_sync_once()
+            _event_heartbeat = time.monotonic()
+        except Exception as e:
+            if getattr(e, "status", None) == 403:
+                log.error(
+                    f"[Event] LIST events 被拒绝 (403)：检查 ClusterRole 的 "
+                    f"events get/list 权限 —— {e}"
+                )
+            else:
+                log.error(f"[Event] 采集失败（保留旧状态，下轮重试）: {e}")
+        time.sleep(EVENT_SYNC_INTERVAL)
 
 
 def _er_to_info(er) -> dict:
@@ -2685,6 +3034,69 @@ def query_capacity_latest(cluster_filter: str = None) -> list:
     return _capacity_rows_to_records(rows)
 
 
+_EVENT_SELECT = (
+    "SELECT cluster, namespace, name, env_id, type, reason, message, count, "
+    "first_seen, last_seen FROM event_history "
+)
+
+def query_events(start_time: datetime, end_time: datetime, name: str = None,
+                 namespace: str = None, cluster_filter: str = None,
+                 env_id: str = None, match_mode: str = "overlap",
+                 limit: int = 200, offset: int = 0) -> list:
+    """按时间窗查询 Event（last_seen 倒序 + event_key tiebreak 保证翻页稳定）。
+
+    overlap 不能被 last_seen 单条件替代：10:00 发生、10:25 仍在刷 count 的
+    FailedScheduling，用 [10:00, 10:01] 查 last_seen 会漏。
+    """
+    start_iso, end_iso = start_time.isoformat(), end_time.isoformat()
+    conditions, params = [], []
+    if match_mode == "first":
+        # 冗余谓词 last_seen >= start：恒成立（last_seen >= first_seen），
+        # 让 planner 能用上 idx_event_last，避免全表扫。
+        conditions += ["first_seen >= %s", "first_seen <= %s", "last_seen >= %s"]
+        params += [start_iso, end_iso, start_iso]
+    elif match_mode == "last":
+        conditions += ["last_seen >= %s", "last_seen <= %s"]
+        params += [start_iso, end_iso]
+    else:
+        conditions += ["first_seen <= %s", "last_seen >= %s"]
+        params += [end_iso, start_iso]
+
+    if env_id:
+        conditions.append("env_id = %s")
+        params.append(env_id)
+    if name:
+        conditions.append("name = %s")
+        params.append(name)
+    if namespace:
+        conditions.append("namespace = %s")
+        params.append(namespace)
+    if cluster_filter:
+        conditions.append("cluster = %s")
+        params.append(cluster_filter)
+    if SKIP_NS:
+        conditions.append("namespace <> ALL(%s)")
+        params.append(list(SKIP_NS))
+
+    sql = (_EVENT_SELECT + "WHERE " + " AND ".join(conditions)
+           + " ORDER BY last_seen DESC, event_key LIMIT %s OFFSET %s")
+    params += [limit, offset]
+
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+        conn.commit()
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    else:
+        _put_conn(conn)
+    cols = ("cluster", "namespace", "name", "env_id", "type", "reason",
+            "message", "count", "first_seen", "last_seen")
+    return [dict(zip(cols, row)) for row in rows]
+
 # ──────────────────────────────────────────────────────────
 # HTTP Handler（api / standalone 模式）
 # ──────────────────────────────────────────────────────────
@@ -2699,8 +3111,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode())
 
-    def _err(self, msg, status=400):
-        self._ok({"error": str(msg), "count": 0, "envs": []}, status)
+    def _err(self, msg, status=400, list_key="envs"):
+        self._ok({"error": str(msg), "count": 0, list_key: []}, status)
 
     def log_message(self, fmt, *args):
         pass
@@ -2766,6 +3178,57 @@ class Handler(BaseHTTPRequestHandler):
             )
         return self._ok(data, status)
 
+    def _pod_events(self, params):
+        """GET /api/v1/pod/events：Pod Event 归档查询。"""
+        st_str = params.get("start_time", [None])[0]
+        et_str = params.get("end_time",   [None])[0]
+        if bool(st_str) != bool(et_str):
+            return self._err(
+                "start_time 和 end_time 需同时提供，或都不提供以使用默认窗口",
+                list_key="events",
+            )
+        end_time = parse_iso(et_str) if et_str else now_utc()
+        start_time = (parse_iso(st_str) if st_str
+                      else end_time - timedelta(days=EVENT_RETENTION_DAYS))
+        if not start_time or not end_time:
+            return self._err("时间格式不合法，请使用 ISO 8601 格式", list_key="events")
+        if start_time > end_time:
+            return self._err("start_time 不能晚于 end_time", list_key="events")
+        # 归一化到 UTC：+08:00 与 Z 指向同一时刻，TEXT 比较才对得上
+        start_time = start_time.astimezone(timezone.utc)
+        end_time = end_time.astimezone(timezone.utc)
+
+        match_mode = params.get("match_mode", ["overlap"])[0]
+        if match_mode not in ("overlap", "first", "last"):
+            return self._err("match_mode 取值: overlap / first / last", list_key="events")
+
+        limit, offset = 200, 0
+        try:
+            if params.get("limit"):
+                limit = int(params["limit"][0])
+            if params.get("offset"):
+                offset = int(params["offset"][0])
+        except ValueError:
+            return self._err("limit / offset 必须为整数", list_key="events")
+        if limit < 1 or limit > 5000:
+            return self._err("limit 取值范围: 1 ~ 5000", list_key="events")
+        if offset < 0:
+            return self._err("offset 不能为负数", list_key="events")
+
+        events = query_events(
+            start_time=start_time,
+            end_time=end_time,
+            name=params.get("name", [None])[0],
+            namespace=params.get("namespace", [None])[0],
+            cluster_filter=params.get("cluster", [None])[0],
+            env_id=params.get("env_id", [None])[0],
+            match_mode=match_mode,
+            limit=limit,
+            offset=offset,
+        )
+        return self._ok({"count": len(events), "limit": limit,
+                         "offset": offset, "events": events})
+
     def do_OPTIONS(self):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -2802,6 +3265,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("start_time 不能晚于 end_time")
             snapshots = query_capacity(start_time, end_time, cluster_filter)
             return self._ok({"count": len(snapshots), "snapshots": snapshots})
+
+        if path == "/api/v1/pod/events":
+            return self._pod_events(params)
 
         # 远程集群代理：/api/v1/envs/history/<cluster>
         # 只在配置了该集群时才接管，避免遮挡未来的本地子路由（如 /github）
@@ -2907,6 +3373,9 @@ if __name__ == "__main__":
         threading.Thread(target=_runner_sync_loop, daemon=True, name="runner-sync").start()
         # arc-fed 排队时间线：binding 只在 CP 面，同一 collector 顺带采集
         threading.Thread(target=_binding_sync_loop, daemon=True, name="binding-sync").start()
+        # Pod Event：CP 创建的 Pod 名就是 <任务ID>-pod，正是白名单要收的对象；
+        # 卡在 CP 未派发的 Pod，Event 只存在于本面，这条分支漏掉就丢一半价值。
+        threading.Thread(target=_event_sync_loop, daemon=True, name="event-sync").start()
         threading.Event().wait()
 
     if MODE in ("collector", "standalone"):
@@ -2922,6 +3391,7 @@ if __name__ == "__main__":
         threading.Thread(target=_flush_loop, daemon=True, name="flush").start()
         threading.Thread(target=_runner_sync_loop, daemon=True, name="runner-sync").start()
         threading.Thread(target=_capacity_loop, daemon=True, name="capacity").start()
+        threading.Thread(target=_event_sync_loop, daemon=True, name="event-sync").start()
 
     if MODE in ("api", "standalone"):
         threading.Thread(target=_cleanup_loop, daemon=True, name="cleanup").start()
