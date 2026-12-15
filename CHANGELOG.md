@@ -13,9 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
   - 新表 `event_history`（主键 = Event UID；`first_seen` 仅 INSERT 写入，`count`/`last_seen` 取 `GREATEST`；表级 autovacuum 参数用幂等 `ALTER TABLE` 设置），4 个索引：`idx_event_env` / `idx_event_name` / `idx_event_cluster` / `idx_event_last`，由 `_ensure_event_indexes` 以 `CREATE INDEX CONCURRENTLY` 构建并检测 `indisvalid=false` 重建
   - 分页拉取：每页 `limit=500` 原始 JSON 逐页解析并显式 `release_conn()`；`continue` 轮内一致、410 或任一分页失败整轮作废；整轮 `EVENT_ROUND_TIMEOUT`（默认 600s）deadline
   - 时间戳回退链 `firstTimestamp → eventTime → series.lastObservedTime → metadata.creationTimestamp`：判空用 truthy（实测大量 Event 的老字段是 `null`），`year < 1970` 的零值与非法值丢弃，写入与查询参数统一归一化成 `+00:00`
-  - 增量写入阈值默认开启：`count` 不变且 `last_seen` 推进不足一个轮询周期则不写；commit 成功后才推进已写状态，整轮成功后按本轮 key 集合驱逐已消失的 Event
+  - 增量写入阈值默认开启：`count` 不变且 `last_seen` 推进不足一个轮询周期则不写；commit 成功后才推进已写状态，整轮成功后按本轮 key 集合驱逐已消失的 Event。同轮无 UID 回退键撞键先就地合并（`count` 取大、`last_seen`/message 取较新行），避免 `ON CONFLICT` 一批内重复命中同一行导致整轮失败
   - 新接口 `GET /api/v1/pod/events`：`env_id` / `name` / `namespace` / `cluster` / `start_time` / `end_time` / `match_mode=overlap|first|last` / `limit` / `offset`，排序 `last_seen DESC, event_key`，固定排除 `SKIP_NS`，时间参数支持 `Z`/`+08:00` 并归一化
-  - 事件线程纳入 `_watchdog_check`（`_EVENT_IDLE_MAX = EVENT_ROUND_TIMEOUT + 2 * EVENT_SYNC_INTERVAL + 120`）；心跳在每轮进/出各刷一次（失败轮也刷），否则 403/网络持续失败会让看门狗把 collector 打成重启-失败循环
+  - 事件线程纳入 `_watchdog_check`（`_EVENT_IDLE_MAX = EVENT_ROUND_TIMEOUT + 2 * EVENT_SYNC_INTERVAL + 120`）；心跳在每轮进/出各刷一次（失败轮也刷），否则 403/网络持续失败会让看门狗把 collector 打成重启-失败循环。`ER_CROSS_ENRICH_ONLY`（karmada-cp）分支也启动 watchdog，且 CP 模式下 `_watchdog_check` 只查 event 线程（无 watcher/capacity 线程，查了必误杀）；清理线程在 DB 瞬断（connect 失败）时保留存活等下一轮
   - 保留期 `EVENT_RETENTION_DAYS`（默认 30 天）；清理改为**启动即跑 + 每 6h**（旧实现首轮 `sleep(86400)`，Pod 活不到 24h 时等于从不清理），多副本用 `pg_try_advisory_lock` 只让一个进程执行，事件表按 10,000 行分批 `DELETE`。清理锁挂在**独立非池化连接**上（finally `close()`），避免池化连接复用后会话永久持锁导致其它进程再也清不了
   - RBAC：`deploy.yaml` 的 ClusterRole 与 `rbac/karmada-cp-reader.yaml` 补 `events` get/list
 - 新增 arc-fed 联邦排队时间线，补齐 Karmada 化后 `wait_duration`（Pod Pending 段）看不见的"资源不足被 hold 在 CP 面 → 分配到集群"排队段：

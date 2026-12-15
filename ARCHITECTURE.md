@@ -367,6 +367,7 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 | - | event_history 只收白名单 Pod 名，白名单外 Event 过期无法补采（不可逆） |
 | - | Event 随 Namespace 删除消失，300s 轮询且 namespace 生命周期 < 5min 时会漏 |
 | - | Event 归档停机超过 `--event-ttl`（默认 1h）会永久丢数（轮询无 RV 回放） |
+| - | **容量上线复核义务**：`EVENT_RETENTION_DAYS=30` 只是默认值，上线 24h 后必须用试点库 `pg_total_relation_size('event_history')` × 30 对照 PVC 余量复核；超余量 60% 先降到 14 天，超 85% 扩卷（白名单命中率按集群 0.26%~100%，不能外推） |
 
 ## 9. 新集群接入流程
 

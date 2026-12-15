@@ -1446,7 +1446,16 @@ def _watch_loop():
 
 
 def _watchdog_check(now: float) -> tuple | None:
-    """心跳巡检（纯函数，可单测）：返回 (线程名, 无活动秒数)，全部健康返回 None。"""
+    """心跳巡检（纯函数，可单测）：返回 (线程名, 无活动秒数)，全部健康返回 None。
+
+    ER_CROSS_ENRICH_ONLY（karmada-cp）没有 watcher / capacity 线程，两者心跳
+    永不刷新——直接查会在阈值后 100% 误杀；CP 分支只挂 event 线程。
+    """
+    if ER_CROSS_ENRICH_ONLY:
+        evt_idle = now - _event_heartbeat
+        if evt_idle > _EVENT_IDLE_MAX:
+            return "event", evt_idle
+        return None
     idle = now - _watcher_heartbeat
     if idle > _WATCHER_IDLE_MAX:
         return "watcher", idle
@@ -1704,10 +1713,13 @@ def _cleanup_loop():
         # 锁必须挂在**独立连接**上：池化连接会被复用，一旦解锁失败（或异常
         # 路径吞掉），该会话会永久持锁，其它进程再也清不了（rollback 不解锁）。
         # 用非池化连接 + finally close：连接关闭即释放所有 session 锁。
-        conn = psycopg2.connect(DATABASE_URL)
-        conn.autocommit = False
+        # connect 在 try 内：DB 瞬断（发布窗口 / PG 重启）时线程必须活着
+        # 等下一轮，否则三个历史表从此不再清理（表只增不减）。
+        conn = None
         got = False
         try:
+            conn = psycopg2.connect(DATABASE_URL)
+            conn.autocommit = False
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_try_advisory_lock(%s)", (_CLEANUP_LOCK_KEY,))
                 got = bool(cur.fetchone()[0])
@@ -1722,23 +1734,25 @@ def _cleanup_loop():
             else:
                 log.info("其它进程正在清理历史，本轮跳过")
         except Exception as e:
-            log.error(f"清理历史时出错: {e}")
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            log.error(f"清理历史时出错（下轮重试）: {e}")
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
         finally:
-            if got:
+            if got and conn is not None:
                 try:
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_unlock(%s)", (_CLEANUP_LOCK_KEY,))
                     conn.commit()
                 except Exception as e:
                     log.warning(f"释放清理锁失败（连接即将关闭，锁随会话释放）: {e}")
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         time.sleep(6 * 3600)
 
 
@@ -3420,6 +3434,9 @@ if __name__ == "__main__":
                       "否则 k8s 客户端不会初始化，线程将空转")
             sys.exit(1)
         log.info("ER 跨集群补写模式（Karmada CP），仅同步 EphemeralRunner …")
+        # CP 分支同样要武装 watchdog：event-sync 是白名单命中率最高的来源，
+        # 挂死无人检出等于这个分支白跑（watchdog_check 在 CP 模式只查 event）。
+        threading.Thread(target=_watcher_watchdog, daemon=True, name="watcher-watchdog").start()
         threading.Thread(target=_runner_sync_loop, daemon=True, name="runner-sync").start()
         # arc-fed 排队时间线：binding 只在 CP 面，同一 collector 顺带采集
         threading.Thread(target=_binding_sync_loop, daemon=True, name="binding-sync").start()

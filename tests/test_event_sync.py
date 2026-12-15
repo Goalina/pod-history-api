@@ -227,7 +227,9 @@ def test_failed_rounds_still_refresh_event_heartbeat():
         ns["_event_sync_loop"]()
     except KeyboardInterrupt:
         pass
-    assert ns["_event_heartbeat"] > 0.0, "失败轮次也必须刷新心跳"
+    assert ns["_event_heartbeat"] == clock["now"], (
+        "进/出双刷：失败轮结束时心跳必须等于最后一轮结束时刻"
+    )
 
 
 def test_event_idle_max_covers_slow_round():
@@ -312,6 +314,91 @@ def test_watchdog_detects_stale_event_thread():
     ns["_event_heartbeat"] = now - ns["_EVENT_IDLE_MAX"] - 1
     stale = ns["_watchdog_check"](now)
     assert stale and stale[0] == "event", stale
+
+
+# ── 5b. watchdog 与清理线程的存活路径 ────────────────────────────────────
+def test_watchdog_skips_watcher_capacity_in_cp_mode():
+    """ER_CROSS_ENRICH_ONLY 没有 watcher/capacity 线程，心跳永不刷新，
+    直接查会 400s/720s crash loop；只有 event 线程受 watchdog 管。"""
+    ns = _load_server_ns()
+    assert ns["ER_CROSS_ENRICH_ONLY"] is False
+    ns["ER_CROSS_ENRICH_ONLY"] = True
+    now = 10_000.0
+    ns["_watcher_heartbeat"] = 0.0      # 早就该判死了
+    ns["_capacity_heartbeat"] = 0.0
+    ns["_event_heartbeat"] = now        # 健康
+    assert ns["_watchdog_check"](now) is None, "CP 模式不能查 watcher/capacity"
+    ns["_event_heartbeat"] = now - ns["_EVENT_IDLE_MAX"] - 1
+    assert ns["_watchdog_check"](now) == ("event", ns["_EVENT_IDLE_MAX"] + 1)
+
+
+def test_cleanup_loop_survives_db_connect_failure():
+    """DB 瞬断时 connect 抛异常不能杀死清理线程（表只增不减就是从这来的）。"""
+    ns = _load_server_ns()
+    attempts = {"n": 0}
+
+    class FakePg:
+        @staticmethod
+        def connect(_dsn):
+            attempts["n"] += 1
+            raise RuntimeError("db down")
+
+    ns["psycopg2"] = FakePg
+    ns["_sleeps"] = 0
+
+    def fake_sleep(_s):
+        ns["_sleeps"] += 1
+        if ns["_sleeps"] >= 3:
+            raise KeyboardInterrupt
+
+    ns["time"] = type("T", (), {"sleep": staticmethod(fake_sleep)})
+    try:
+        ns["_cleanup_loop"]()
+    except KeyboardInterrupt:
+        pass
+    assert attempts["n"] == 3 and ns["_sleeps"] == 3, (attempts, ns["_sleeps"])
+
+
+def test_cleanup_skips_round_when_lock_taken():
+    """拿不到锁（其它进程在清）必须跳过本轮且不跑清理。"""
+    ns = _load_server_ns()
+    ran = []
+
+    class FakeCur:
+        def __init__(self, outer):
+            self.outer = outer
+
+        def execute(self, sql, params=None):
+            if "pg_try_advisory_lock" in sql:
+                self.outer["got"] = False
+
+        def fetchone(self):
+            return (self.outer.get("got", False),)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    outer = {"got": True}
+    conn = type("C", (), {"cursor": lambda self: FakeCur(outer),
+                          "commit": lambda self: None,
+                          "rollback": lambda self: None,
+                          "close": lambda self: None})()
+    ns["psycopg2"] = type("P", (), {"connect": staticmethod(lambda _d: conn)})
+    ns["_cleanup_old_history"] = lambda: ran.append("history")
+    ns["_cleanup_old_events"] = lambda _c: ran.append("events") or 0
+
+    def fake_sleep(_s):
+        raise KeyboardInterrupt
+
+    ns["time"] = type("T", (), {"sleep": staticmethod(fake_sleep)})
+    try:
+        ns["_cleanup_loop"]()
+    except KeyboardInterrupt:
+        pass
+    assert ran == [], "拿不到清理锁必须跳过本轮"
 
 
 # ── 6. 分批清理 ──────────────────────────────────────────────────────────
