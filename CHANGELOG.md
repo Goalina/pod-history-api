@@ -10,13 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 - 新增 Pod Event 归档与查询（`event_history` + `GET /api/v1/pod/events`）：
   - collector / standalone（含 `ER_CROSS_ENRICH_ONLY` 的 karmada-cp 分支）新增 `event-sync` 线程，每 `EVENT_SYNC_INTERVAL`（默认 300s）全量 LIST Pod Event。用轮询而非 watch：Event 独立于 Pod、TTL 约 1h，level-triggered 即可，不需要 resourceVersion 回放；代价是停机超过 TTL 会永久丢数
   - 白名单过滤 `EVENT_POD_NAME_PATTERNS`（默认 `^\d+-pod$,^lease-env-`，非法正则启动即失败）：`^\d+-pod$` 命中 Karmada 创建并派发的 `<任务ID>-pod`（控制面/虚拟集群为主），`-workflow` 与成员集群原生负载不入库。每轮打 `匹配 X / 跳过 Y` 统计，匹配率骤降可发现命名漂移
-  - 新表 `event_history`（主键 = Event UID；`first_seen` 仅 INSERT 写入，`count`/`last_seen` 取 `GREATEST`；表级 autovacuum 参数用幂等 `ALTER TABLE` 设置），4 个索引：`idx_event_env` / `idx_event_name` / `idx_event_cluster` / `idx_event_last`
+  - 新表 `event_history`（主键 = Event UID；`first_seen` 仅 INSERT 写入，`count`/`last_seen` 取 `GREATEST`；表级 autovacuum 参数用幂等 `ALTER TABLE` 设置），4 个索引：`idx_event_env` / `idx_event_name` / `idx_event_cluster` / `idx_event_last`，由 `_ensure_event_indexes` 以 `CREATE INDEX CONCURRENTLY` 构建并检测 `indisvalid=false` 重建
   - 分页拉取：每页 `limit=500` 原始 JSON 逐页解析并显式 `release_conn()`；`continue` 轮内一致、410 或任一分页失败整轮作废；整轮 `EVENT_ROUND_TIMEOUT`（默认 600s）deadline
   - 时间戳回退链 `firstTimestamp → eventTime → series.lastObservedTime → metadata.creationTimestamp`：判空用 truthy（实测大量 Event 的老字段是 `null`），`year < 1970` 的零值与非法值丢弃，写入与查询参数统一归一化成 `+00:00`
   - 增量写入阈值默认开启：`count` 不变且 `last_seen` 推进不足一个轮询周期则不写；commit 成功后才推进已写状态，整轮成功后按本轮 key 集合驱逐已消失的 Event
   - 新接口 `GET /api/v1/pod/events`：`env_id` / `name` / `namespace` / `cluster` / `start_time` / `end_time` / `match_mode=overlap|first|last` / `limit` / `offset`，排序 `last_seen DESC, event_key`，固定排除 `SKIP_NS`，时间参数支持 `Z`/`+08:00` 并归一化
-  - 事件线程纳入 `_watchdog_check`（`_EVENT_IDLE_MAX = 2 * EVENT_SYNC_INTERVAL + 120`）
-  - 保留期 `EVENT_RETENTION_DAYS`（默认 30 天）；清理改为**启动即跑 + 每 6h**（旧实现首轮 `sleep(86400)`，Pod 活不到 24h 时等于从不清理），多副本用 `pg_try_advisory_lock` 只让一个进程执行，事件表按 10,000 行分批 `DELETE`
+  - 事件线程纳入 `_watchdog_check`（`_EVENT_IDLE_MAX = EVENT_ROUND_TIMEOUT + 2 * EVENT_SYNC_INTERVAL + 120`）；心跳在每轮进/出各刷一次（失败轮也刷），否则 403/网络持续失败会让看门狗把 collector 打成重启-失败循环
+  - 保留期 `EVENT_RETENTION_DAYS`（默认 30 天）；清理改为**启动即跑 + 每 6h**（旧实现首轮 `sleep(86400)`，Pod 活不到 24h 时等于从不清理），多副本用 `pg_try_advisory_lock` 只让一个进程执行，事件表按 10,000 行分批 `DELETE`。清理锁挂在**独立非池化连接**上（finally `close()`），避免池化连接复用后会话永久持锁导致其它进程再也清不了
   - RBAC：`deploy.yaml` 的 ClusterRole 与 `rbac/karmada-cp-reader.yaml` 补 `events` get/list
 - 新增 arc-fed 联邦排队时间线，补齐 Karmada 化后 `wait_duration`（Pod Pending 段）看不见的"资源不足被 hold 在 CP 面 → 分配到集群"排队段：
   - karmada-cp collector（`ER_CROSS_ENRICH_ONLY` 模式）新增 binding-sync 线程：每 `BINDING_SYNC_INTERVAL`（默认 60s）LIST CP 面 `spec.schedulerName=arc-dispatcher` 的 ResourceBinding，按注解 `ascend-ci.com/queued-since` / `grant-opened-at` 提取排队/释放时间戳，UPSERT 新表 `binding_history`（主键 = binding UID；`first_seen` 仅 INSERT 写入，upsert 保留旧值；`released_at` 为空 = 当前排队中）。用 LIST 而非 watch：时间戳在注解里是权威的（dispatcher 时钟），binding 生命周期远大于 LIST 周期。前置：CP 侧专用只读身份 `pod-history-cp-reader`（清单 `rbac/karmada-cp-reader.yaml`：`ephemeralrunners` 与 `resourcebindings` 的 get/list，凭据经 Vault 注入）

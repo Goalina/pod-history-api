@@ -39,7 +39,7 @@ def _ev(name, ns="ci", kind="Pod", uid="uid-1", last=None, first=None,
     return {
         "metadata": {"uid": uid, "creationTimestamp": creation},
         "involvedObject": {"kind": kind, "name": name, "namespace": ns,
-                           "uid": "pod-" + uid},
+                           "uid": ("pod-" + uid) if uid else ""},
         "type": typ, "reason": reason, "message": message,
         "count": count, "lastTimestamp": last, "firstTimestamp": first,
         "eventTime": event_time,
@@ -198,6 +198,110 @@ def test_event_page_releases_connection_and_keeps_continue():
     assert api.kwargs["_request_timeout"] == (5, 30)
     assert api.kwargs["field_selector"] == "involvedObject.kind=Pod"
 
+
+# ── 4b. 故障路径：心跳 / 分页中途失败 / 查询归一化 ──────────────────────
+def test_failed_rounds_still_refresh_event_heartbeat():
+    """403/网络持续失败不能让心跳停更：否则 watchdog 会形成重启-失败循环。"""
+    ns = _load_server_ns()
+    ns["_event_heartbeat"] = 0.0
+    clock = {"now": 1000.0}
+
+    def fake_sync():
+        clock["now"] += 1.0
+        raise RuntimeError("403 forbidden")
+
+    ns["_event_sync_once"] = fake_sync
+    ns["_k8s_core"] = None
+    # 让循环只跑 3 轮：sleep 处抛异常退出
+    ns["EVENT_SYNC_INTERVAL"] = 0
+
+    def fake_sleep(_s):
+        ns["_sleeps"] = ns.get("_sleeps", 0) + 1
+        if ns["_sleeps"] >= 3:
+            raise KeyboardInterrupt
+
+    ns["time"] = type("T", (), {"monotonic": staticmethod(lambda: clock["now"]),
+                                 "sleep": staticmethod(fake_sleep),
+                                 "time": staticmethod(lambda: clock["now"])})
+    try:
+        ns["_event_sync_loop"]()
+    except KeyboardInterrupt:
+        pass
+    assert ns["_event_heartbeat"] > 0.0, "失败轮次也必须刷新心跳"
+
+
+def test_event_idle_max_covers_slow_round():
+    """一轮 600s deadline + 一个周期 300s 必须小于心跳阈值，否则正常慢轮被误杀。"""
+    ns = _load_server_ns()
+    assert ns["_EVENT_IDLE_MAX"] >= (
+        ns["EVENT_ROUND_TIMEOUT"] + ns["EVENT_SYNC_INTERVAL"]
+    ), ns["_EVENT_IDLE_MAX"]
+
+
+def test_page_failure_discards_whole_round():
+    page1 = ([_ev("1-pod", uid="a", last="2026-12-15T10:00:00Z")], "tok")
+
+    class BoomApi:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, _core, cont):
+            self.calls += 1
+            if self.calls == 1:
+                return page1
+            raise RuntimeError("continue 410 gone")
+
+    ns = _load_server_ns()
+    ns["_event_page"] = BoomApi()
+    written = []
+    ns["_event_upsert"] = lambda recs: written.extend(recs)
+    ns["_event_written"]["keep-me"] = (1, "2026-12-15T09:00:00+00:00")
+    try:
+        ns["_event_sync_once"]()
+        raise AssertionError("分页失败必须抛出整轮作废")
+    except RuntimeError:
+        pass
+    assert written == [], "分页中途失败不能写半份数据"
+    assert "keep-me" in ns["_event_written"], "整轮失败不能驱逐已写状态"
+
+
+def test_duplicate_fallback_keys_are_merged_before_upsert():
+    """无 UID 时回退键可能同轮撞键，ON CONFLICT 会报 affect row a second time。"""
+    ns = _load_server_ns()
+    same = dict(uid=None, name="1-pod", ns="ci", last="2026-12-15T10:00:00Z")
+    ev1 = _ev(**same, count=2)
+    ev1["metadata"]["uid"] = ""
+    ev2 = _ev(**same, count=5)
+    ev2["metadata"]["uid"] = ""
+    ev2["lastTimestamp"] = "2026-12-15T10:10:00Z"
+    got = _run_round(ns, [([ev1, ev2], "")])
+    assert len(got) == 1, f"同键必须先合并，实际 {len(got)} 行"
+    assert got[0]["count"] == 5
+    assert got[0]["last_seen"] == "2026-12-15T10:10:00+00:00"
+
+
+def test_pod_events_query_normalizes_timezone():
+    from datetime import datetime, timezone
+    ns = _load_server_ns()
+    calls = []
+
+    class FakeHandler:
+        def _ok(self, data, status=200):
+            return data
+
+        def _err(self, msg, status=400, list_key="envs"):
+            raise AssertionError(f"不应报错: {msg}")
+
+    ns["query_events"] = lambda **kw: calls.append(kw) or []
+    h = FakeHandler()
+    ns["Handler"]._pod_events(h, {"start_time": ["2026-12-14T18:00:00+08:00"],
+                                 "end_time": ["2026-12-15T02:00:00+08:00"]})
+    ns["Handler"]._pod_events(h, {"start_time": ["2026-12-14T10:00:00Z"],
+                                 "end_time": ["2026-12-14T18:00:00Z"]})
+    first, second = calls[0], calls[1]
+    assert first["start_time"] == second["start_time"], (first, second)
+    assert first["end_time"] == second["end_time"]
+    assert first["start_time"].utcoffset().total_seconds() == 0
 
 # ── 5. watchdog ──────────────────────────────────────────────────────────
 def test_watchdog_detects_stale_event_thread():

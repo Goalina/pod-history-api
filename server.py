@@ -551,11 +551,12 @@ _EVENT_TABLE_SQL = """
     )
 """
 
-_EVENT_INDEXES_SQL = [
-    "CREATE INDEX IF NOT EXISTS idx_event_env ON event_history(env_id, last_seen DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_event_name ON event_history(name, last_seen DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_event_cluster ON event_history(cluster, last_seen DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_event_last ON event_history(last_seen)",
+# (索引名, 目标定义)：与 _INDEXES 同构，交给 _ensure_event_indexes 自愈
+_EVENT_INDEXES = [
+    ("idx_event_env", "event_history(env_id, last_seen DESC)"),
+    ("idx_event_name", "event_history(name, last_seen DESC)"),
+    ("idx_event_cluster", "event_history(cluster, last_seen DESC)"),
+    ("idx_event_last", "event_history(last_seen)"),
 ]
 
 # CREATE TABLE IF NOT EXISTS ... WITH (...) 对已存在的表不会重设参数
@@ -695,6 +696,29 @@ def _ensure_indexes(cur):
             log.error(f"索引 {name} 未就绪，本次跳过（相关查询可能变慢）")
 
 
+def _ensure_event_indexes(cur):
+    """event_history 索引自愈：CONCURRENTLY 构建，检测 indisvalid=false 后重建。
+
+    CREATE INDEX IF NOT EXISTS 永远不会修复并发构建失败留下的无效索引；
+    planner 不采用它，查询会悄悄退化为全表扫。DDL 跑在迁移锁内的 autocommit
+    连接上，同一时刻只有一个进程在建索引。
+    """
+    for name, target in _EVENT_INDEXES:
+        try:
+            state = _index_state(cur, name)
+            if state is True:
+                continue
+            if state is False:
+                log.warning(f"索引 {name} 无效（indisvalid=false），删除重建")
+                cur.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+            cur.execute(
+                f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {target}"
+            )
+            if _index_state(cur, name) is not True:
+                log.error(f"索引 {name} 创建后仍无效，本次跳过")
+        except Exception as e:
+            log.error(f"索引 {name} 处理失败（事件查询可能变慢）: {e}")
+
 def _try_migration_lock(mig) -> bool:
     """非阻塞尝试获取迁移 advisory lock，每次尝试都是独立短事务。
 
@@ -720,7 +744,8 @@ def _schema_ready(cur) -> bool:
     """pod_history 是否已具备所有必需列（用于拿不到迁移锁时的完整性校验）。"""
     cur.execute(
         "SELECT count(*) FROM information_schema.columns "
-        "WHERE table_name = 'pod_history' AND column_name = ANY(%s)",
+        "WHERE table_schema = current_schema() AND table_name = 'pod_history' "
+        "AND column_name = ANY(%s)",
         (list(_REQUIRED_COLUMNS),),
     )
     return cur.fetchone()[0] == len(_REQUIRED_COLUMNS)
@@ -729,7 +754,8 @@ def _event_schema_ready(cur) -> bool:
     """event_history 是否已存在且具备所有必需列（新表，缺失要快速失败重启重试）。"""
     cur.execute(
         "SELECT count(*) FROM information_schema.columns "
-        "WHERE table_name = 'event_history' AND column_name = ANY(%s)",
+        "WHERE table_schema = current_schema() AND table_name = 'event_history' "
+        "AND column_name = ANY(%s)",
         (list(_EVENT_REQUIRED_COLUMNS),),
     )
     return cur.fetchone()[0] == len(_EVENT_REQUIRED_COLUMNS)
@@ -791,8 +817,7 @@ def _init_db():
                 with mig.cursor() as evt_cur:
                     evt_cur.execute(_EVENT_TABLE_SQL)
                     evt_cur.execute(_EVENT_ALTER_SQL)
-                    for sql in _EVENT_INDEXES_SQL:
-                        evt_cur.execute(sql)
+                    _ensure_event_indexes(evt_cur)
                 with mig.cursor() as cur:
                     if not _event_schema_ready(cur):
                         raise RuntimeError("event_history 建表后仍不完整")
@@ -828,7 +853,9 @@ _last_resource_version   = None  # 断点续传：上次成功处理的 resource
 _CAPACITY_IDLE_MAX        = 2 * _CAPACITY_BUCKET + 120
 _capacity_heartbeat       = time.monotonic()
 # Event 采集线程：LIST 打在半开连接上会无限阻塞且不抛异常，只能靠心跳缺席检出
-_EVENT_IDLE_MAX           = 2 * EVENT_SYNC_INTERVAL + 120
+# 阈值必须覆盖「一整轮跑到 EVENT_ROUND_TIMEOUT + 一个 sleep 周期」，否则正常的
+# 慢轮（分页多 / apiserver 慢但没到 deadline）会被 watchdog 当卡死杀掉。
+_EVENT_IDLE_MAX           = EVENT_ROUND_TIMEOUT + 2 * EVENT_SYNC_INTERVAL + 120
 _event_heartbeat          = time.monotonic()
 
 
@@ -1674,7 +1701,11 @@ def _cleanup_loop():
         # Pod 活不到 24h，等于清理永远不执行（表只增不减）。
         # 清理是全局 DELETE（不按 cluster 过滤），多副本里只允许一个执行：
         # 用 session 级 advisory lock 抢占，拿不到就跳过本轮。
-        conn = _get_conn()
+        # 锁必须挂在**独立连接**上：池化连接会被复用，一旦解锁失败（或异常
+        # 路径吞掉），该会话会永久持锁，其它进程再也清不了（rollback 不解锁）。
+        # 用非池化连接 + finally close：连接关闭即释放所有 session 锁。
+        conn = psycopg2.connect(DATABASE_URL)
+        conn.autocommit = False
         got = False
         try:
             with conn.cursor() as cur:
@@ -1702,18 +1733,14 @@ def _cleanup_loop():
                     with conn.cursor() as cur:
                         cur.execute("SELECT pg_advisory_unlock(%s)", (_CLEANUP_LOCK_KEY,))
                     conn.commit()
-                except Exception:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-            _put_conn(conn)
+                except Exception as e:
+                    log.warning(f"释放清理锁失败（连接即将关闭，锁随会话释放）: {e}")
+            try:
+                conn.close()
+            except Exception:
+                pass
         time.sleep(6 * 3600)
 
-
-# ──────────────────────────────────────────────────────────
-# 集群卡数快照（collector / standalone 模式）
-# ──────────────────────────────────────────────────────────
 
 def _list_items_raw(api_call, timeout=60, **kwargs) -> list:
     """以原始 JSON 取列表，跳过 kubernetes 客户端逐对象反序列化。
@@ -1940,7 +1967,8 @@ def _event_record(ev: dict, cluster: str) -> dict | None:
         last = first
 
     try:
-        count = max(1, int(ev.get("count") or series.get("count") or 1))
+        count = min(2 ** 31 - 1,
+                    max(1, int(ev.get("count") or series.get("count") or 1)))
     except (TypeError, ValueError):
         count = 1
 
@@ -2005,7 +2033,7 @@ def _event_sync_once():
     """一轮全量 LIST → 白名单 → 阈值 diff → upsert；任一分页失败整轮作废。"""
     started = time.monotonic()
     deadline = started + EVENT_ROUND_TIMEOUT
-    seen, pending = set(), []
+    seen, pending_by_key = set(), {}
     total = skipped = 0
     cont = ""
     while True:
@@ -2026,10 +2054,24 @@ def _event_sync_once():
                     parse_iso(rec["last_seen"]) - prev_last
                 ).total_seconds() < EVENT_SYNC_INTERVAL:
                     continue
-            pending.append(rec)
+            prev_pending = pending_by_key.get(rec["event_key"])
+            if prev_pending is None:
+                pending_by_key[rec["event_key"]] = rec
+            elif rec["last_seen"] >= prev_pending["last_seen"]:
+                # 回退键（无 UID）可能同轮撞键：ON CONFLICT 不允许同一批里
+                # 重复命中同一行（affect row a second time），先就地合并。
+                prev_pending["count"] = max(prev_pending["count"], rec["count"])
+                prev_pending.update(
+                    count=prev_pending["count"],
+                    last_seen=rec["last_seen"],
+                    message=rec["message"],
+                    type=rec["type"],
+                    reason=rec["reason"],
+                )
         if not cont:
             break
 
+    pending = list(pending_by_key.values())
     if pending:
         _event_upsert(pending)          # 成功才推进「已写」状态
         for rec in pending:
@@ -2047,9 +2089,13 @@ def _event_sync_once():
 def _event_sync_loop():
     global _event_heartbeat
     while True:
+        # 前后各刷一次（照 _capacity_loop）：心跳只表示「线程还活着」。
+        # 若只在成功轮后刷新，403/网络持续失败会让心跳停在启动时刻，
+        # watchdog 720s 后杀进程 → 重启 → 再失败，全天 crash loop，
+        # 连带 watcher / flush 一起反复重启。
+        _event_heartbeat = time.monotonic()
         try:
             _event_sync_once()
-            _event_heartbeat = time.monotonic()
         except Exception as e:
             if getattr(e, "status", None) == 403:
                 log.error(
@@ -2058,6 +2104,8 @@ def _event_sync_loop():
                 )
             else:
                 log.error(f"[Event] 采集失败（保留旧状态，下轮重试）: {e}")
+        finally:
+            _event_heartbeat = time.monotonic()
         time.sleep(EVENT_SYNC_INTERVAL)
 
 
@@ -3048,7 +3096,9 @@ def query_events(start_time: datetime, end_time: datetime, name: str = None,
     overlap 不能被 last_seen 单条件替代：10:00 发生、10:25 仍在刷 count 的
     FailedScheduling，用 [10:00, 10:01] 查 last_seen 会漏。
     """
-    start_iso, end_iso = start_time.isoformat(), end_time.isoformat()
+    # 归一化不依赖 handler：第二个调用方忘了 astimezone 就会让 TEXT 比较错位
+    start_iso = start_time.astimezone(timezone.utc).isoformat()
+    end_iso = end_time.astimezone(timezone.utc).isoformat()
     conditions, params = [], []
     if match_mode == "first":
         # 冗余谓词 last_seen >= start：恒成立（last_seen >= first_seen），
