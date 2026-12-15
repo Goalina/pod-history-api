@@ -725,6 +725,13 @@ _WATCHER_IDLE_MAX        = 400   # 超过此秒数无心跳则视为卡死
 _watcher_heartbeat       = time.monotonic()
 _last_resource_version   = None  # 断点续传：上次成功处理的 resourceVersion
 
+# 容量线程心跳：正常一轮 = 睡到桶边界(≤CAPACITY_INTERVAL) + 采集耗时，
+# 阈值给 2 个桶周期 + 120s 余量。
+# 背景（issue #65）：2026-12-14 hk-001 容量线程挂在无超时的 LIST 上 18h 无感知
+# ——watchdog 此前只盯 watcher 心跳，容量线程没有心跳、挂死不告警。
+_CAPACITY_IDLE_MAX        = 2 * _CAPACITY_BUCKET + 120
+_capacity_heartbeat       = time.monotonic()
+
 
 def _load_uids_from_db():
     conn = _get_conn()
@@ -1122,6 +1129,7 @@ def _extract_record(pod) -> dict | None:
                     namespace=meta.namespace,
                     plural="ephemeralrunners",
                     name=runner_name,
+                    _request_timeout=15,
                 )
                 rs = runner.get("status", {})
                 rl = runner.get("metadata", {}).get("labels", {})
@@ -1139,7 +1147,13 @@ def _extract_record(pod) -> dict | None:
                 if extend_env_comments:
                     log.info(f"  EphemeralRunner {runner_name}: job={extend_env_comments.get('job_display_name', '')}")
             except Exception as e:
-                log.debug(f"获取 EphemeralRunner {runner_name} 失败: {e}")
+                if getattr(e, "status", None) == 404:
+                    # ER 已删除：pod 终态事件晚于 CR 删除是常态，不是故障
+                    log.debug(f"获取 EphemeralRunner {runner_name} 失败（已删除）: {e}")
+                else:
+                    # 超时/网络类失败（如 _request_timeout=15 触发）：静默 debug 会
+                    # 让 extend_env_comments 缺字段无迹可寻，至少 warning 可见
+                    log.warning(f"获取 EphemeralRunner {runner_name} 失败: {e}")
 
     worker_kind = _worker_kind(pod)
     if worker_kind == "lws":
@@ -1305,13 +1319,29 @@ def _watch_loop():
             # 注意：此处不刷新心跳，连接持续失败时 watchdog 将在 400s 后触发重启
 
 
+def _watchdog_check(now: float) -> tuple | None:
+    """心跳巡检（纯函数，可单测）：返回 (线程名, 无活动秒数)，全部健康返回 None。"""
+    idle = now - _watcher_heartbeat
+    if idle > _WATCHER_IDLE_MAX:
+        return "watcher", idle
+    cap_idle = now - _capacity_heartbeat
+    if cap_idle > _CAPACITY_IDLE_MAX:
+        return "capacity", cap_idle
+    return None
+
+
 def _watcher_watchdog():
-    """监控 watcher 心跳，超时则重启进程（由 K8s 自动拉起）。"""
+    """监控 watcher / 容量线程心跳，超时则重启进程（由 K8s 自动拉起）。
+
+    容量线程的挂死形态是"无异常抛出"（issue #65：LIST 打在半开连接上
+    永不返回），try/except 接不住，只能靠心跳缺席检出。
+    """
     while True:
         time.sleep(60)
-        idle = time.monotonic() - _watcher_heartbeat
-        if idle > _WATCHER_IDLE_MAX:
-            log.error(f"Pod watcher 心跳超时 ({int(idle)}s 无活动)，重启进程 …")
+        stale = _watchdog_check(time.monotonic())
+        if stale:
+            name, idle = stale
+            log.error(f"{name} 线程心跳超时 ({int(idle)}s 无活动)，重启进程 …")
             os._exit(1)
 
 
@@ -1353,7 +1383,7 @@ def _reconcile():
     # 2. 获取 K8s 当前所有 Pod：live_uids 只含 Running/Pending（真正在跑的）；
     #    all_by_uid 含全部（包括 Succeeded/Failed 但尚未 GC 的），用于读取 finishedAt。
     try:
-        pods = _k8s_core.list_pod_for_all_namespaces()
+        pods = _k8s_core.list_pod_for_all_namespaces(_request_timeout=60)
         live_uids  = {p.metadata.uid for p in pods.items
                       if p.status and p.status.phase in RUNNING_PHASES}
         all_by_uid = {p.metadata.uid: p for p in pods.items}
@@ -1440,7 +1470,7 @@ def _reconcile():
 def _initial_scan():
     log.info(f"初始扫描集群 [{CLUSTER_ID or 'local'}] 运行中 Pod …")
     try:
-        pods = _k8s_core.list_pod_for_all_namespaces()
+        pods = _k8s_core.list_pod_for_all_namespaces(_request_timeout=60)
         count = 0
         for pod in pods.items:
             if pod.metadata.namespace in SKIP_NS:
@@ -1524,13 +1554,20 @@ def _cleanup_loop():
 # 集群卡数快照（collector / standalone 模式）
 # ──────────────────────────────────────────────────────────
 
-def _list_items_raw(api_call, **kwargs) -> list:
+def _list_items_raw(api_call, timeout=60, **kwargs) -> list:
     """以原始 JSON 取列表，跳过 kubernetes 客户端逐对象反序列化。
 
     后者对上千对象的列表极慢（实测 741 个 Pod、8MB：默认反序列化 30s，
     原始 JSON 仅 ~10s），且纯 CPU 占用 GIL，会拖慢同进程 watcher/flush。
+
+    timeout：客户端超时秒数，**必须传 int**——kubernetes==31.0.0 的
+    rest.py isinstance 检查只认 int，float 会被静默忽略（超时不生效；
+    新版 SDK 已认 float）。无超时的 LIST 打在半开连接上会永久挂死线程
+    （issue #65：hk-001 容量线程卡死 18h）。urllib3.Timeout(total)
+    覆盖连接与读取两个阶段：等不到响应头、或 body 读停滞（单次 recv
+    无数据）超阈值都会抛异常，交给上层 except 走重试。
     """
-    resp = api_call(_preload_content=False, **kwargs)
+    resp = api_call(_preload_content=False, _request_timeout=int(timeout), **kwargs)
     return json.loads(resp.read()).get("items", []) or []
 
 
@@ -1657,6 +1694,7 @@ def _next_capacity_sleep(now: float) -> float:
 
 
 def _capacity_loop():
+    global _capacity_heartbeat
     while True:
         # 先睡到下一个整 bucket 边界再采集，保证 snapshot_time 与采集时刻一致，
         # 且从第一个桶起就连续：
@@ -1664,10 +1702,14 @@ def _capacity_loop():
         #    数秒~数十秒）会叠加到周期上，相位逐轮漂移、周期性跳过整个 bucket；
         #  - 若启动后立即采集，首轮相位随机，会产生错标/跳桶（实测 hk-001 丢过桶）。
         time.sleep(_next_capacity_sleep(time.time()))
+        # 心跳：采集前后各刷一次。若 _collect_capacity 挂死（issue #65），
+        # 心跳停更，由 _watcher_watchdog 检出后重启进程兜底。
+        _capacity_heartbeat = time.monotonic()
         try:
             _collect_capacity()
         except Exception as e:
             log.error(f"[容量] 循环异常: {e}")
+        _capacity_heartbeat = time.monotonic()
 
 
 def _er_to_info(er) -> dict:
@@ -1703,6 +1745,7 @@ def _sync_ephemeral_runners():
             group="actions.github.com",
             version="v1alpha1",
             plural="ephemeralrunners",
+            _request_timeout=60,
         )
     except Exception as e:
         log.error(f"列举 EphemeralRunner 失败: {e}")
@@ -1792,7 +1835,8 @@ def _sync_remote_workflow_pods(runner_map: dict):
     """
     try:
         nodes = _k8s_core.list_node(
-            label_selector="liqo.io/type=virtual-node").items
+            label_selector="liqo.io/type=virtual-node",
+            _request_timeout=30).items
     except Exception as e:
         log.error(f"[跨集群] 列节点失败: {e}")
         return
@@ -1804,7 +1848,8 @@ def _sync_remote_workflow_pods(runner_map: dict):
     for vn in vnode_set:
         try:
             pods = _k8s_core.list_pod_for_all_namespaces(
-                field_selector=f"spec.nodeName={vn}").items
+                field_selector=f"spec.nodeName={vn}",
+                _request_timeout=30).items
         except Exception as e:
             log.error(f"[跨集群] 列 {vn} 上 pod 失败: {e}")
             continue
@@ -2235,6 +2280,7 @@ def _sync_resource_bindings():
             group="work.karmada.io",
             version="v1alpha2",
             plural="resourcebindings",
+            _request_timeout=60,
         )
     except Exception as e:
         log.error(f"列举 ResourceBinding 失败: {e}")
@@ -2864,10 +2910,11 @@ if __name__ == "__main__":
         threading.Event().wait()
 
     if MODE in ("collector", "standalone"):
-        # watchdog 必须先于初始扫描启动：_initial_scan 的 list_pod_for_all_namespaces
-        # 没有超时，远端集群 API 半开时会永久阻塞主线程。若 watchdog 后启动，此刻进程
-        # 里只剩一个卡在 socket read 的主线程，无任何自愈路径（2026-12-10 事故：5 个
-        # collector 静默 4.5h）。先武装 watchdog，卡死也能在 _WATCHER_IDLE_MAX 内退出重启。
+        # watchdog 必须先于 DB 加载与初始扫描启动：_initial_scan /
+        # _load_uids_from_db 仍可能长时间阻塞（慢 DB 查询、远端 API 慢），
+        # 虽然现在 K8s LIST 已带 _request_timeout，但 watchdog 是最后一道
+        # 自愈防线——先武装，任何卡死都能在阈值内退出重启（2026-12-10
+        # 事故：5 个 collector 静默 4.5h，#55）。
         threading.Thread(target=_watcher_watchdog, daemon=True, name="watcher-watchdog").start()
         _load_uids_from_db()
         _initial_scan()

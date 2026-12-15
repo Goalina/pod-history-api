@@ -187,7 +187,8 @@ def test_sync_resource_bindings():
             self.items = items or []
             self.raise_on_list = raise_on_list
 
-        def list_cluster_custom_object(self, group, version, plural):
+        def list_cluster_custom_object(self, group, version, plural, **kwargs):
+            # **kwargs：兼容 _request_timeout 等客户端超时参数
             if self.raise_on_list:
                 raise RuntimeError("cp unreachable")
             return {"items": self.items}
