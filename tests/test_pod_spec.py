@@ -15,6 +15,7 @@
 # 5. 查询：query_pod_spec / Handler._pod_spec
 import json
 import os
+from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("MODE", "api")
 os.environ.setdefault("DATABASE_URL", "postgresql://unused@localhost/unused")
@@ -31,7 +32,9 @@ def _load_server_ns():
 
 
 def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
-              creation="2026-12-15T10:00:00Z"):
+              creation=None):
+    if creation is None:
+        creation = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -62,6 +65,9 @@ def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
                 "livenessProbe": {"httpGet": {"httpHeaders": [
                     {"name": "Authorization", "value": "Bearer leak"},
                 ]}},
+                "lifecycle": {"postStart": {"httpGet": {"httpHeaders": [
+                    {"name": "X-Token", "value": "lifecycle-leak"},
+                ]}}},
             }],
             "initContainers": [{
                 "name": "init",
@@ -88,6 +94,8 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
     # probe 的 httpHeaders.value 清空
     hdr = clean["spec"]["containers"][0]["livenessProbe"]["httpGet"]["httpHeaders"][0]
     assert hdr == {"name": "Authorization", "value": ""}, hdr
+    hook_hdr = clean["spec"]["containers"][0]["lifecycle"]["postStart"]["httpGet"]["httpHeaders"][0]
+    assert hook_hdr == {"name": "X-Token", "value": ""}, hook_hdr
     # env value 清空，key 与 valueFrom 保留
     envs = clean["spec"]["containers"][0]["env"]
     assert envs[0] == {"name": "TOKEN", "value": ""}, envs[0]
@@ -100,7 +108,14 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
     assert raw["metadata"]["annotations"]["ci.example.com/api-token"] == "leak-me"
     assert raw["spec"]["containers"][0]["env"][0]["value"] == "secret-value"
     assert raw["spec"]["containers"][0]["livenessProbe"]["httpGet"]["httpHeaders"][0]["value"] == "Bearer leak"
+    assert raw["spec"]["containers"][0]["lifecycle"]["postStart"]["httpGet"]["httpHeaders"][0]["value"] == "lifecycle-leak"
     assert raw["status"]["phase"] == "Pending"
+
+
+def test_pod_spec_record_skips_pods_older_than_retention():
+    ns = _load_server_ns()
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    assert ns["_pod_spec_record"](_pod_dict(creation=old), "c") is None
 
 
 # ── 2. 白名单 / 记录构造 ─────────────────────────────────────────────────
@@ -108,13 +123,15 @@ def test_pod_spec_record_whitelist_matches_event_whitelist():
     ns = _load_server_ns()
     for name in ["1582337754756571143-pod",
                  "lease-env-fe6c0-480658cdc2ddd2cc17a934b6e40b96b3-main-0"]:
-        rec = ns["_pod_spec_record"](_pod_dict(name=name, uid="u-" + name), "cn12-001")
+        raw = _pod_dict(name=name, uid="u-" + name)
+        rec = ns["_pod_spec_record"](raw, "cn12-001")
         assert rec, name
         assert rec["env_id"] == "u-" + name
         assert rec["cluster"] == "cn12-001"
         assert rec["namespace"] == "argo"
         assert rec["name"] == name
-        assert rec["created_at"] == "2026-12-15T10:00:00+00:00", rec["created_at"]
+        assert rec["created_at"] == ns["_event_ts"](
+            raw["metadata"]["creationTimestamp"]), rec["created_at"]
         spec = json.loads(rec["spec"])
         assert "status" not in spec and "managedFields" not in spec["metadata"]
 
@@ -138,7 +155,6 @@ def test_maybe_save_only_inserts_once_per_env_id():
             uid="pod-uid-1",
             annotations={"workflow-ref": "x"},
             labels={"run-id": "1"},
-            creation_timestamp="2026-12-15T10:00:00Z",
             managed_fields=[ns["k8s_client"].V1ManagedFieldsEntry(manager="m")],
         ),
         spec=ns["k8s_client"].V1PodSpec(
@@ -172,8 +188,7 @@ def test_maybe_save_failure_not_marked_seen():
 
     ns["_insert_pod_spec"] = boom
     pod = ns["k8s_client"].V1Pod(metadata=ns["k8s_client"].V1ObjectMeta(
-        name="1-pod", namespace="argo", uid="u-retry",
-        creation_timestamp="2026-12-15T10:00:00Z"))
+        name="1-pod", namespace="argo", uid="u-retry"))
     ns["_maybe_save_pod_spec"](pod)  # 吞掉异常，不杀 watcher
     ns["_maybe_save_pod_spec"](pod)
     assert attempts["n"] == 2, "写失败不能标记已存，下一事件必须重试"
@@ -201,15 +216,23 @@ def test_prune_pod_spec_seen_drops_expired_entries():
 def test_initial_scan_saves_spec_for_whitelisted_pod():
     ns = _load_server_ns()
     k8s = ns["k8s_client"]
+    recent = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
     pod = k8s.V1Pod(
         metadata=k8s.V1ObjectMeta(
             name="1582337754756571143-pod", namespace="argo",
-            uid="u-pending", creation_timestamp="2026-12-15T10:00:00Z"),
+            uid="u-pending", creation_timestamp=recent),
         status=k8s.V1PodStatus(phase="Pending"),
+    )
+    old_pod = k8s.V1Pod(
+        metadata=k8s.V1ObjectMeta(
+            name="1582337754756571144-pod", namespace="argo",
+            uid="u-old", creation_timestamp=old),
+        status=k8s.V1PodStatus(phase="Succeeded"),
     )
     ns["_k8s_core"] = type("Core", (), {
         "list_pod_for_all_namespaces":
-            staticmethod(lambda **kw: type("L", (), {"items": [pod]})()),
+            staticmethod(lambda **kw: type("L", (), {"items": [pod, old_pod]})()),
     })()
     ns["_extract_record"] = lambda _p: None
     inserted = []
@@ -478,6 +501,13 @@ def test_handler_pod_spec_validates_env_id():
     ns["query_pod_spec"] = lambda env_id: {"env_id": env_id, "spec": {}}
     ns["Handler"]._pod_spec(h, {"env_id": ["u1"]})
     assert ok_calls and ok_calls[-1][0]["env_id"] == "u1"
+
+    # 真实 Handler._err：错误体 spec 为 null（不是 []）
+    h2 = object.__new__(ns["Handler"])
+    bodies = []
+    h2._ok = lambda data, status=200: bodies.append((data, status))
+    ns["Handler"]._err(h2, "bad", 400, "spec", True)
+    assert bodies[-1][0] == {"error": "bad", "count": 0, "spec": None}
 
 
 if __name__ == "__main__":

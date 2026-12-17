@@ -813,7 +813,7 @@ cluster=karmada-cp&match_mode=overlap&limit=100&offset=0"
 脱敏口径：
 - 剥离 `status`、`metadata.managedFields`；
 - 剥离 annotation `kubectl.kubernetes.io/last-applied-configuration`，以及 key 命中 `token|secret|password|passwd|api[_-]?key` 的 annotation；其余 `annotations`/`labels` 保留；
-- `containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`），probe `httpGet.httpHeaders[].value` 置空（保留 header name）；
+- `containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`），probe / lifecycle hook 的 `httpHeaders[].value` 置空（保留 header name）；
 - **未脱敏边界**：`command`/`args`、`volumes`、`imagePullSecrets`、`serviceAccountName` 等原样保留，可能含敏感引用；接口与现有路由一样无内置鉴权，请按内网/网关鉴权要求暴露。
 
 白名单同 Pod Event：`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`SKIP_NS` 跳过；`-workflow` 是默认正则不命中（非显式排除）。

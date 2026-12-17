@@ -376,6 +376,12 @@ def parse_iso(s: str) -> datetime | None:
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
+def _history_cutoff() -> datetime:
+    """历史清理 cutoff：当天 UTC 零点往前 RETENTION_DAYS 天。"""
+    midnight = now_utc().replace(hour=0, minute=0, second=0, microsecond=0)
+    return datetime.fromtimestamp(
+        midnight.timestamp() - RETENTION_DAYS * 86400, tz=timezone.utc)
+
 
 # ──────────────────────────────────────────────────────────
 # PostgreSQL 连接池
@@ -1701,17 +1707,30 @@ def _initial_scan():
                 _pod_spec_seen[r["env_id"]] = now
             _maybe_prune_pod_spec_seen(now)
 
+        cutoff_iso = _history_cutoff().isoformat()
         for pod in pods.items:
             # 初始扫描可能较慢；刷新心跳避免 watchdog 误杀
             _watcher_heartbeat = time.monotonic()
             if pod.metadata.namespace in SKIP_NS:
                 continue
-            # 启动时已存在的白名单 Pod（含 Pending）先归档首次 spec 快照
-            rec = _pod_spec_record_from_pod(pod)
-            if rec:
-                spec_batch.append(rec)
-                if len(spec_batch) >= 200:
-                    flush_spec_batch()
+            # 启动时已存在的白名单 Pod（含 Pending）先归档首次 spec 快照；
+            # 早于保留期 cutoff 的 Pod 不归档（否则入库即被清理，重启反复重写）
+            ts = pod.metadata.creation_timestamp
+            if isinstance(ts, datetime):
+                ts = (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc))
+                created = ts.astimezone(timezone.utc).isoformat()
+            else:
+                created = _event_ts(ts)
+            if not created or created >= cutoff_iso:
+                try:
+                    rec = _pod_spec_record_from_pod(pod)
+                except Exception as e:
+                    log.warning(f"初始扫描构造 Pod spec 快照失败: {e}")
+                    rec = None
+                if rec:
+                    spec_batch.append(rec)
+                    if len(spec_batch) >= 200:
+                        flush_spec_batch()
             phase = (pod.status.phase or "Unknown") if pod.status else "Unknown"
             if phase not in RUNNING_PHASES:
                 continue
@@ -1741,11 +1760,7 @@ def _initial_scan():
 # ──────────────────────────────────────────────────────────
 
 def _cleanup_old_history():
-    cutoff = now_utc().replace(hour=0, minute=0, second=0, microsecond=0)
-    cutoff = datetime.fromtimestamp(
-        cutoff.timestamp() - RETENTION_DAYS * 86400,
-        tz=timezone.utc,
-    )
+    cutoff = _history_cutoff()
     conn = _get_conn()
     try:
         with conn.cursor() as cur:
@@ -2258,6 +2273,20 @@ def _maybe_prune_pod_spec_seen(now: float | None = None):
         _prune_pod_spec_seen(now)
         _pod_spec_last_prune = now
 
+def _scrub_http_headers(obj):
+    """递归清空容器内所有 httpHeaders[].value（probe / lifecycle hook 等）。"""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "httpHeaders" and isinstance(v, list):
+                for h in v:
+                    if isinstance(h, dict) and "value" in h:
+                        h["value"] = ""
+            else:
+                _scrub_http_headers(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _scrub_http_headers(item)
+
 def _sanitize_pod_spec(pod_dict: dict) -> dict:
     """剥 status/managedFields/敏感 annotation；annotations/labels 其余保留；env value 清空。"""
     # 只拷贝 metadata/spec（status 可能很大，不必深拷贝后再丢）
@@ -2284,14 +2313,8 @@ def _sanitize_pod_spec(pod_dict: dict) -> dict:
                 for e in c.get("env") or []:
                     if isinstance(e, dict) and "value" in e:
                         e["value"] = ""
-                # probe 的 httpHeaders 常被用来带鉴权头
-                for pf in ("livenessProbe", "readinessProbe", "startupProbe"):
-                    probe = c.get(pf)
-                    http_get = probe.get("httpGet") if isinstance(probe, dict) else None
-                    if isinstance(http_get, dict):
-                        for h in http_get.get("httpHeaders") or []:
-                            if isinstance(h, dict) and "value" in h:
-                                h["value"] = ""
+                # probe / lifecycle hook 的 httpHeaders 常被用来带鉴权头
+                _scrub_http_headers(c)
     return clean
 
 def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
@@ -2305,6 +2328,8 @@ def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
     if not uid:
         return None
     created = _event_ts(meta.get("creationTimestamp")) or now_utc().isoformat()
+    if created < _history_cutoff().isoformat():
+        return None
     clean = _sanitize_pod_spec(pod_dict)
     return {
         "env_id":     uid,
