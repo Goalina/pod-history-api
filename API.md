@@ -11,6 +11,7 @@
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
 | `GET /api/v1/clusters/capacity` | 各集群加速卡 **总/已用/可用**（含节点级明细） | ❌ | 集群卡数总览与趋势 |
 | `GET /api/v1/pod/events` | **Pod Event 归档**（白名单 Pod 的 OOMKilled / FailedScheduling 等） | ✅ `limit`/`offset` | 排障：为什么排队 / 被杀 / 起不来 |
+| `GET /api/v1/pod/spec` | **Pod spec 快照**（白名单 Pod 首次出现时的脱敏 JSON） | — | 排障：当时 Pod 配置长什么样 |
 | `GET /api/v1/health` | 健康检查 | — | 探活 |
 
 两个路由共享同一套过滤参数（`start_time` / `end_time` / `match_mode` / `status` / `name_prefix` / `cluster`），下方「请求参数」章节通用。差异仅两点：
@@ -769,4 +770,65 @@ env_id=8de0c2ad-9340-422a-a8c8-46cf1a9416ec"
 curl "https://pod-history-api.test.osinfra.cn/api/v1/pod/events?\
 start_time=2026-12-14T00:00:00Z&end_time=2026-12-15T00:00:00Z&\
 cluster=karmada-cp&match_mode=overlap&limit=100&offset=0"
+```
+
+## `GET /api/v1/pod/spec`
+
+按 `env_id`（Pod UID）返回该 Pod **首次出现时**归档的脱敏 spec 快照（`pod_spec_snapshot` 表）。每个 `env_id` 只有一份，不版本化。
+
+### 请求参数
+
+| 参数 | 必填 | 说明 |
+|---|---|---|
+| `env_id` | ✅ | Pod UID（与 `/envs/history`、`/pod/events` 的 `env_id` 一致） |
+
+### 响应示例
+
+```json
+{
+  "env_id": "8de0c2ad-9340-422a-a8c8-46cf1a9416ec",
+  "cluster": "cn12-001",
+  "namespace": "argo",
+  "name": "1582337754756571143-pod",
+  "created_at": "2026-12-15T10:00:00+00:00",
+  "spec": {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+      "name": "1582337754756571143-pod",
+      "namespace": "argo",
+      "uid": "8de0c2ad-9340-422a-a8c8-46cf1a9416ec",
+      "annotations": {},
+      "labels": {}
+    },
+    "spec": {
+      "containers": [
+        {"name": "main", "image": "...", "env": [{"name": "TOKEN", "value": ""}]}
+      ]
+    }
+  }
+}
+```
+
+脱敏口径：
+- 剥离 `status`、`metadata.managedFields`；
+- 剥离 annotation `kubectl.kubernetes.io/last-applied-configuration`，以及 key 命中 `token|secret|password|passwd|api[_-]?key` 的 annotation；其余 `annotations`/`labels` 保留；
+- `containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`），probe / lifecycle hook 的 `httpHeaders[].value` 置空（保留 header name）；
+- **未脱敏边界**：`command`/`args`、`volumes`、`imagePullSecrets`、`serviceAccountName` 等原样保留，可能含敏感引用；接口与现有路由一样无内置鉴权，请按内网/网关鉴权要求暴露。
+
+白名单同 Pod Event：`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`SKIP_NS` 跳过；`-workflow` 是默认正则不命中（非显式排除）。
+
+### 错误响应
+
+| HTTP | 触发条件 |
+|---|---|
+| `400` | 缺少 `env_id` |
+| `404` | 该 `env_id` 无快照 |
+
+错误体固定为 `{"error": "...", "count": 0, "spec": null}`（与 `/envs/history` 的 `envs` 键区分；成功响应 `spec` 为对象）。
+
+### 请求示例
+
+```bash
+curl "https://pod-history-api.test.osinfra.cn/api/v1/pod/spec?env_id=8de0c2ad-9340-422a-a8c8-46cf1a9416ec"
 ```
