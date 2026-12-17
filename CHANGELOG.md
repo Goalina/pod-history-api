@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ## [Unreleased]
 
 ### Added
+- 新增 `wlcb-002` 集群 collector（Vault key `wlcb002`，新 key 起干净名字不带历史 `ascend` 前缀）：A5 世代集群（11 节点 / 8×8 卡 Ascend950DT 96G / karmada 成员 / ephemeralrunners CRD 已装）。端点 `116.204.93.19:6443` 经白名单放行（面板机 `119.8.52.77` + 006 集群 NAT 出口 EIP 池）；证书 SAN 含端点 IP，**kubeconfig 走 CA 正规校验**（区别于 sh-002/wlcb-001 的 insecure 模式）。身份 `arc-history:pod-history-collector`（最小权限：pods list/watch、nodes list、events list、ephemeralrunners get/list），上线前置的 SA/RBAC/token 已线上创建并验证
 - 新增 Pod Event 归档与查询（`event_history` + `GET /api/v1/pod/events`）：
   - collector / standalone（含 `ER_CROSS_ENRICH_ONLY` 的 karmada-cp 分支）新增 `event-sync` 线程，每 `EVENT_SYNC_INTERVAL`（默认 300s）全量 LIST Pod Event。用轮询而非 watch：Event 独立于 Pod、TTL 约 1h，level-triggered 即可，不需要 resourceVersion 回放；代价是停机超过 TTL 会永久丢数
   - 白名单过滤 `EVENT_POD_NAME_PATTERNS`（默认 `^\d+-pod$,^lease-env-`，非法正则启动即失败）：`^\d+-pod$` 命中 Karmada 创建并派发的 `<任务ID>-pod`（控制面/虚拟集群为主），`-workflow` 与成员集群原生负载不入库。每轮打 `匹配 X / 跳过 Y` 统计，匹配率骤降可发现命名漂移
