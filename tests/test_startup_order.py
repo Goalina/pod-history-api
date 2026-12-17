@@ -45,10 +45,26 @@ def test_watchdog_starts_before_initial_scan():
 
 
 def test_watchdog_started_before_watcher_thread():
-    """watchdog 与 watcher 都在 collector 分支内，且 watchdog 只启动一次。"""
+    """watchdog 与 watcher 都在 collector 分支内，watchdog 先启动。
+
+    watchdog 启动点恰为 2 处：collector/standalone 分支与 ER_CROSS_ENRICH_ONLY
+    （karmada-cp）分支——两条路径运行时互斥，但每个分支内 watchdog 都必须
+    先武装再起业务线程（#55 教训同样适用于 CP 分支的 event-sync）。
+    """
     block = _main_block()
-    assert block.count('target=_watcher_watchdog') == 1, "watchdog 应恰好启动一次"
+    assert block.count('target=_watcher_watchdog') == 2, (
+        "watchdog 应恰好启动两次（collector 分支 + karmada-cp 分支）"
+    )
     assert _pos(block, r'target=_watcher_watchdog') < _pos(block, r'target=_watch_loop')
+
+
+def test_watchdog_started_before_event_thread_in_cp_branch():
+    """karmada-cp 分支：watchdog 先于 event-sync 线程（挂死可自愈）。"""
+    block = _main_block()
+    cp = block[block.index("if ER_CROSS_ENRICH_ONLY:"):]
+    assert _pos(cp, r'target=_watcher_watchdog') < _pos(cp, r'target=_event_sync_loop'), (
+        "karmada-cp 分支的 watchdog 必须先于 event-sync 启动"
+    )
 
 
 if __name__ == "__main__":

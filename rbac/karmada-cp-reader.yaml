@@ -32,6 +32,11 @@ rules:
   - apiGroups: ["work.karmada.io"]
     resources: ["resourcebindings"]
     verbs: ["get", "list"]
+  # Pod Event（event_history）：CP 创建的 Pod 名是 <任务ID>-pod，卡在 CP
+  # 未派发的 Pod 只有本面有 Event，是事件归档的最大单一来源
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -10,6 +10,7 @@ pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符�
 - **集群卡数快照**：每 5 分钟采集各集群加速卡（NPU/GPU）的总数、已用数、可用数
 - **CI 工作流富化**：从 EphemeralRunner（GitHub Actions）/ AtomGit 注解 / Buildkite 注解中提取工作流信息，写入 Pod 记录
 - **arc-fed 联邦排队时间线**：采集 Karmada CP 面 ResourceBinding 的排队/释放时间戳（`binding_history` 表），与 Pod 记录 join，输出资源不足被锁（held）→ 分配到集群 的完整排队时间轴（`fed_*` 字段）
+- **Pod Event 归档**：各 collector 每 `EVENT_SYNC_INTERVAL`（默认 300s）全量 LIST Pod Event，按白名单（默认 `^\d+-pod$`、`^lease-env-`）落 `event_history`，保留 `EVENT_RETENTION_DAYS`（默认 30 天），供「为什么排队 / 被杀 / 起不来」回溯
 
 ## 2. 整体架构
 
@@ -25,6 +26,7 @@ pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符�
 │  ┌──────┴─────────────────┴─────────────────┴──────┐  ┌────────────┐  │             │
 │  │           PostgreSQL（共享 DB）                  │←─│ 读写数据   │──┘             │
 │  │  pod_history / cluster_card_snapshot            │  └────────────┘                │
+│  │  binding_history / event_history                │                                │
 │  └─────────────────────────────────────────────────┘                                │
 │                                                                                       │
 │  ┌──────────────────────────┐  ┌─────────────────────────────────────────────────┐ │
@@ -188,6 +190,26 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 空注解时不会覆盖已落库的时间线；坏 `creationTimestamp` 归一化失败写空串
 （可被清理、同名去重时不误当最新）。
 
+### 5.4 event_history（Pod Event 归档）
+
+| 列 | 说明 |
+|----|------|
+| event_key | Event UID（主键）；无 UID 时回退 `cluster\|namespace\|name\|reason\|first_seen` |
+| cluster / namespace / name | 归属集群、命名空间、Pod 名（与 `pod_history.name` 对齐） |
+| env_id | Pod UID（与 `pod_history.env_id` 对齐，可 join） |
+| type / reason / message | Normal/Warning、原因、消息（截断 500 字符） |
+| count | Event 聚合次数（`max(旧值, 新值)`） |
+| first_seen / last_seen | UTC ISO 8601（`+00:00`）；`first_seen` 只在 INSERT 写入 |
+| _updated_at | 采集写入时刻 |
+
+只归档白名单 Pod 名（`EVENT_POD_NAME_PATTERNS`，默认 `^\d+-pod$,^lease-env-`）。
+`^\d+-pod$` 实际命中 **Karmada 创建并派发的 `<任务ID>-pod`**（控制面与虚拟集群为主），
+成员集群原生负载（listener / buildkite / `-workflow`）不入库：**无事件 ≠ 没发生事件**。
+
+`ON CONFLICT (event_key)` 保留 `first_seen`、`count`/`last_seen` 取 `GREATEST`；
+写入前 `first_seen`/`last_seen` 归一为 `+00:00`（K8s 给 `Z`）。清理为分批
+`DELETE ... WHERE ctid IN (... LIMIT 10000)`，由单进程（advisory lock）执行。
+
 ## 6. K8s API 最小权限
 
 ### 6.1 标准 collector（sz-lab 模板，其他集群同理）
@@ -198,6 +220,9 @@ rules:
 - apiGroups: [""]
   resources: [pods]
   verbs: [get, list, watch]       # watch Pod 事件 + list Pod（对账/容量）
+- apiGroups: [""]
+  resources: [events]
+  verbs: [get, list]              # Pod Event 归档（全量 LIST，白名单过滤后落库）
 - apiGroups: [""]
   resources: [nodes]
   verbs: [get, list]              # 容量采集 list_node
@@ -221,9 +246,13 @@ rules:
 - apiGroups: [work.karmada.io]
   resources: [resourcebindings]
   verbs: [get, list]              # arc-fed 排队时间线
+- apiGroups: [""]
+  resources: [events]
+  verbs: [get, list]              # CP 创建 <任务ID>-pod 的 Event（event_history）
 ```
 
-不需要 pods/nodes 权限（不 watch Pod、不采集容量）。
+不需要 pods/nodes 权限（不 watch Pod、不采集容量）。CP 面 Pod Event 是事件归档
+命中率最高的来源（卡在 CP 未派发的 Pod，Event 只存在于本面）。
 
 ### 6.3 权限创建命令（新集群接入时）
 
@@ -323,6 +352,7 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 | `GET /api/v1/envs/history/atomgit` | api | ✅ limit/offset | 仅 AtomGit CI |
 | `GET /api/v1/envs/history/<cluster>` | api | 透传 | 远程集群 history 代理 |
 | `GET /api/v1/clusters/capacity` | api | ❌ | 各集群卡数（不带时间=最新，带时间=区间） |
+| `GET /api/v1/pod/events` | api | ✅ limit/offset | Pod Event 归档（时间窗 + 白名单 Pod） |
 | `GET /api/v1/health` | any | - | 健康检查 |
 
 ## 8. 已知限制与待办
@@ -334,6 +364,10 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 | - | TEXT 时间戳跨时区比较（parse_iso 未统一 UTC） |
 | - | k8s 客户端无请求超时（集群不可达时重试 ~9 分钟） |
 | - | cluster 命名不一致（gy003/gy006 vs gy-001/gy-004） |
+| - | event_history 只收白名单 Pod 名，白名单外 Event 过期无法补采（不可逆） |
+| - | Event 随 Namespace 删除消失，300s 轮询且 namespace 生命周期 < 5min 时会漏 |
+| - | Event 归档停机超过 `--event-ttl`（默认 1h）会永久丢数（轮询无 RV 回放） |
+| - | **容量上线复核义务**：`EVENT_RETENTION_DAYS=30` 只是默认值，上线 24h 后必须用试点库 `pg_total_relation_size('event_history')` × 30 对照 PVC 余量复核；超余量 60% 先降到 14 天，超 85% 扩卷（白名单命中率按集群 0.26%~100%，不能外推） |
 
 ## 9. 新集群接入流程
 
