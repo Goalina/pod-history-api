@@ -70,6 +70,7 @@ pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符�
 | wlcb-001 | 公网 EIP | Vault `wlcb001` | |
 | sh-001 | 公网 EIP | Vault `sh001` | |
 | sh-002 | 公网 EIP | Vault `sh002` | |
+| wlcb-002 | 公网 EIP | Vault `wlcb002`（`116.204.93.19:6443`，证书 CA 正规校验） | A5：11 节点 / 8×8 卡 Ascend950DT；karmada 成员 |
 | **sz-lab** | **VPN sidecar** | Vault `szlab`（内网地址 `10.0.254.194:6443`） | 华为云内网生产集群 |
 | **karmada-cp** | 公网 EIP | Vault `karmadacp`（`1.95.146.120:32443`） | Karmada 控制面，ER 补写模式 |
 
