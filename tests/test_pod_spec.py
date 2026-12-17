@@ -178,6 +178,23 @@ def test_maybe_save_only_inserts_once_per_env_id():
     assert len(saved) == 1
 
 
+def test_maybe_save_marks_seen_for_old_pod_without_insert():
+    ns = _load_server_ns()
+    saved = []
+    ns["_insert_pod_spec"] = lambda rec: saved.append(rec)
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    pod = ns["k8s_client"].V1Pod(metadata=ns["k8s_client"].V1ObjectMeta(
+        name="1-pod", namespace="argo", uid="u-old",
+        creation_timestamp=old))
+    calls = []
+    real = ns["_pod_spec_record_from_pod"]
+    ns["_pod_spec_record_from_pod"] = lambda p: (calls.append(1), real(p))[1]
+    ns["_maybe_save_pod_spec"](pod)
+    ns["_maybe_save_pod_spec"](pod)
+    assert not saved
+    assert len(calls) == 1 and "u-old" in ns["_pod_spec_seen"]
+
+
 def test_maybe_save_failure_not_marked_seen():
     ns = _load_server_ns()
     attempts = {"n": 0}

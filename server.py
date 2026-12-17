@@ -2403,6 +2403,10 @@ def _maybe_save_pod_spec(pod):
             return
         rec = _pod_spec_record_from_pod(pod)
         if rec is None:
+            # 白名单 / uid 已校验，None 只可能是超保留期跳过；记 seen 避免
+            # 该 Pod 后续每个 MODIFIED 事件都重复序列化
+            _pod_spec_seen[uid] = time.time()
+            _maybe_prune_pod_spec_seen()
             return
         _insert_pod_spec(rec)
         now = time.time()
