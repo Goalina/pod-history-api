@@ -810,7 +810,7 @@ cluster=karmada-cp&match_mode=overlap&limit=100&offset=0"
 }
 ```
 
-脱敏口径：剥离 `status` 与 `metadata.managedFields`；**`annotations`/`labels` 完整保留**；`containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`）。白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS`，`-workflow` 与 `SKIP_NS` 排除）。
+脱敏口径：剥离 `status`、`metadata.managedFields` 与 annotation `kubectl.kubernetes.io/last-applied-configuration`（含 apply 时原始清单）；其余 `annotations`/`labels` 保留；`containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`）。白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS`，`-workflow` 与 `SKIP_NS` 排除）。
 
 ### 错误响应
 

@@ -222,7 +222,7 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 |----|------|
 | env_id | Pod UID（主键，与 `pod_history.env_id` / `event_history.env_id` 对齐） |
 | cluster / namespace / name | 归属集群、命名空间、Pod 名 |
-| spec | 脱敏后的 Pod JSON 文本：剥 `status` / `metadata.managedFields`；`annotations`/`labels` 完整保留；容器 `env[].value` 置空（保留 key 与 `valueFrom`） |
+| spec | 脱敏后的 Pod JSON 文本：剥 `status` / `metadata.managedFields` / annotation `kubectl.kubernetes.io/last-applied-configuration`；其余 `annotations`/`labels` 保留；容器 `env[].value` 置空（保留 key 与 `valueFrom`） |
 | created_at | Pod `creationTimestamp`（UTC ISO 8601 `+00:00`，清理按此列） |
 | _updated_at | 首次写入时刻 |
 

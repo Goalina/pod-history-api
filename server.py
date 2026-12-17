@@ -2201,12 +2201,16 @@ def _prune_pod_spec_seen(now: float | None = None):
         _pod_spec_seen.pop(uid, None)
 
 def _sanitize_pod_spec(pod_dict: dict) -> dict:
-    """剥 status/managedFields；annotations/labels 完整保留；env value 清空。"""
+    """剥 status/managedFields/last-applied-configuration；annotations/labels 保留；env value 清空。"""
     clean = copy.deepcopy(pod_dict)
     clean.pop("status", None)
     meta = clean.get("metadata")
     if isinstance(meta, dict):
         meta.pop("managedFields", None)
+        # last-applied-configuration 含 kubectl apply 时的原始清单（明文 env 等）
+        annotations = meta.get("annotations")
+        if isinstance(annotations, dict):
+            annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
     spec = clean.get("spec")
     if isinstance(spec, dict):
         for field in ("containers", "initContainers", "ephemeralContainers"):

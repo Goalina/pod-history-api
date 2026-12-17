@@ -40,7 +40,10 @@ def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
             "namespace": ns,
             "uid": uid,
             "creationTimestamp": creation,
-            "annotations": {"workflow-ref": "org/repo/.github/workflows/ci.yml@main"},
+            "annotations": {
+                "workflow-ref": "org/repo/.github/workflows/ci.yml@main",
+                "kubectl.kubernetes.io/last-applied-configuration": "{\"secret\":\"x\"}",
+            },
             "labels": {"run-id": "12345"},
             "managedFields": [{"manager": "kube-controller-manager"}],
             "resourceVersion": "999",
@@ -73,8 +76,10 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
 
     assert "status" not in clean
     assert "managedFields" not in clean["metadata"]
-    # annotations / labels 必须完整保留
-    assert clean["metadata"]["annotations"] == raw["metadata"]["annotations"]
+    # annotations / labels 完整保留，但 last-applied-configuration 必须剥掉
+    assert clean["metadata"]["annotations"] == {
+        "workflow-ref": "org/repo/.github/workflows/ci.yml@main"
+    }, clean["metadata"]["annotations"]
     assert clean["metadata"]["labels"] == raw["metadata"]["labels"]
     # env value 清空，key 与 valueFrom 保留
     envs = clean["spec"]["containers"][0]["env"]
@@ -84,6 +89,7 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
     assert clean["spec"]["initContainers"][0]["env"][0]["value"] == ""
     # 输入不被原地修改
     assert raw["metadata"]["managedFields"] == [{"manager": "kube-controller-manager"}]
+    assert "kubectl.kubernetes.io/last-applied-configuration" in raw["metadata"]["annotations"]
     assert raw["spec"]["containers"][0]["env"][0]["value"] == "secret-value"
     assert raw["status"]["phase"] == "Pending"
 

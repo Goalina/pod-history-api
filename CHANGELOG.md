@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 - 新增 Pod spec 快照归档与查询（`pod_spec_snapshot` + `GET /api/v1/pod/spec`，issue #72）：
   - 复用 watcher 已有 Pod 对象，不新增采集通道；白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`-workflow` 与 `SKIP_NS` 排除）；仅成员集群采集（CP collector 无 Pod watcher）
   - 每个 `env_id`（Pod UID）只存**首次出现的一份**：`INSERT ... ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新；内存 `_pod_spec_seen` 挡 MODIFIED 洪峰（记录写入时刻，达 1 万条按 30 天保留期修剪，复用 `_k8s_core.api_client` 序列化），写失败不记 seen 下个事件重试，异常吞掉不杀 watcher；采集钩子挂在 `_initial_scan`（含 Pending）与 `_watch_loop`
-  - 脱敏：剥 `status` 与 `metadata.managedFields`；**`annotations`/`labels` 完整保留**；`containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`）
+  - 脱敏：剥 `status`、`metadata.managedFields` 与 annotation `kubectl.kubernetes.io/last-applied-configuration`；其余 `annotations`/`labels` 保留；`containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`）
   - 清理并入 `_cleanup_old_history`（`RETENTION_DAYS` 默认 30 天、每 6h、advisory lock 单进程），按 `created_at`（Pod `creationTimestamp`）删除，新增 `idx_pod_spec_created` 索引
   - 新接口 `GET /api/v1/pod/spec?env_id=<Pod UID>`：返回解析后的脱敏 `spec` 对象；缺 `env_id` → 400，无快照 → 404，错误键 `spec`
   - 实测容量（2026-12-17）：脱敏后 ~24KB/份，白名单增量 ~2,400/天，30 天约 7.5 万份 ≈ 1.8GB 原始 / ~0.5GB 落盘（TOAST 压缩），占 20Gi pg PVC 约 2–9%
