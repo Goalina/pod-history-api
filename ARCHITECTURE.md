@@ -215,7 +215,7 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 
 复用 watcher 已拿到的完整 Pod 对象，白名单同 `event_history`
 （`EVENT_POD_NAME_PATTERNS` 默认只命中 `^\d+-pod$`/`^lease-env-`，`-workflow` 不命中，`SKIP_NS` 跳过），每个 `env_id` 只存
-**首次出现的一份**（`created_at` 早于保留期 cutoff 的 Pod 跳过）（`ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新）。
+**首次出现的一份**（`ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新；`created_at` 早于保留期 cutoff 的 Pod 跳过）。
 仅成员集群采集（CP collector 无 Pod watcher）。
 
 | 列 | 说明 |
