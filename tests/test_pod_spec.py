@@ -169,6 +169,118 @@ def test_insert_sql_is_first_only():
     assert "ON CONFLICT (env_id) DO NOTHING" in ns["_POD_SPEC_INSERT_SQL"]
 
 
+# ── 3b. seen 集合按保留期修剪 ────────────────────────────────────────────
+def test_prune_pod_spec_seen_drops_expired_entries():
+    ns = _load_server_ns()
+    now = 10_000_000.0
+    ns["_pod_spec_seen"].update({
+        "old": now - 31 * 86400,
+        "new": now - 1 * 86400,
+    })
+    ns["_prune_pod_spec_seen"](now)
+    assert "old" not in ns["_pod_spec_seen"]
+    assert "new" in ns["_pod_spec_seen"]
+
+
+# ── 3c. 采集钩子 / 迁移 / 清理 / 查询边界 ───────────────────────────────
+def test_initial_scan_saves_spec_for_whitelisted_pod():
+    ns = _load_server_ns()
+    k8s = ns["k8s_client"]
+    pod = k8s.V1Pod(
+        metadata=k8s.V1ObjectMeta(
+            name="1582337754756571143-pod", namespace="argo",
+            uid="u-pending", creation_timestamp="2026-12-15T10:00:00Z"),
+        status=k8s.V1PodStatus(phase="Pending"),
+    )
+    ns["_k8s_core"] = type("Core", (), {
+        "list_pod_for_all_namespaces":
+            staticmethod(lambda **kw: type("L", (), {"items": [pod]})()),
+    })()
+    ns["_extract_record"] = lambda _p: None
+    seen = []
+    ns["_maybe_save_pod_spec"] = lambda p: seen.append(p)
+    ns["_initial_scan"]()
+    assert len(seen) == 1 and seen[0] is pod
+
+
+def test_watch_loop_calls_maybe_save_pod_spec():
+    ns = _load_server_ns()
+    k8s = ns["k8s_client"]
+    pod = k8s.V1Pod(
+        metadata=k8s.V1ObjectMeta(
+            name="1582337754756571143-pod", namespace="argo",
+            uid="u-watch", resource_version="5"),
+        status=k8s.V1PodStatus(phase="Unknown"),
+    )
+
+    class FakeWatch:
+        def stream(self, *_a, **_kw):
+            yield {"type": "ADDED", "object": pod}
+            raise KeyboardInterrupt
+
+    ns["k8s_watch"] = type("W", (), {"Watch": FakeWatch})
+    ns["_k8s_core"] = type("Core", (), {
+        "list_pod_for_all_namespaces": staticmethod(lambda **kw: None),
+    })()
+    ns["_last_resource_version"] = "1"  # 跳过 _reconcile
+    ns["_extract_record"] = lambda _p: None
+    seen = []
+    ns["_maybe_save_pod_spec"] = lambda p: seen.append(p)
+    try:
+        ns["_watch_loop"]()
+    except KeyboardInterrupt:
+        pass
+    assert len(seen) == 1 and seen[0] is pod
+
+
+def test_init_db_creates_pod_spec_table_and_index():
+    ns = _load_server_ns()
+    executed = []
+
+    class FakeCur:
+        def execute(self, sql, params=None):
+            executed.append(sql)
+
+        def fetchone(self):
+            return (0,)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class FakeConn:
+        autocommit = False
+
+        def cursor(self):
+            return FakeCur()
+
+        def close(self):
+            pass
+
+    class FakePg:
+        class pool:
+            @staticmethod
+            def ThreadedConnectionPool(*a, **kw):
+                return None
+
+        @staticmethod
+        def connect(_dsn):
+            return FakeConn()
+
+    ns["psycopg2"] = FakePg
+    ns["_acquire_migration_lock"] = lambda _m: True
+    ns["_schema_ready"] = lambda _c: True
+    ns["_event_schema_ready"] = lambda _c: True
+    ns["_pod_spec_schema_ready"] = lambda _c: True
+    ns["_ensure_indexes"] = lambda _c: None
+    ns["_ensure_event_indexes"] = lambda _c: None
+    ns["_init_db"]()
+    assert any("CREATE TABLE IF NOT EXISTS pod_spec_snapshot" in s for s in executed), executed
+    assert any("idx_pod_spec_created" in s for s in executed), executed
+
+
 def test_insert_uses_connection_pool():
     ns = _load_server_ns()
     executed = []
@@ -209,7 +321,7 @@ def test_cleanup_old_history_also_deletes_pod_spec():
         rowcount = 0
 
         def execute(self, sql, params=None):
-            statements.append(sql)
+            statements.append((sql, params))
 
         def __enter__(self):
             return self
@@ -224,7 +336,11 @@ def test_cleanup_old_history_also_deletes_pod_spec():
     ns["_get_conn"] = lambda: conn
     ns["_put_conn"] = lambda c, error=False: None
     ns["_cleanup_old_history"]()
-    assert any("pod_spec_snapshot" in s and "DELETE" in s for s in statements), statements
+    spec_dels = [(s, p) for s, p in statements
+                 if "DELETE FROM pod_spec_snapshot" in s]
+    assert spec_dels, statements
+    assert "created_at <" in spec_dels[0][0]
+    assert spec_dels[0][1] == (spec_dels[0][1][0],) and spec_dels[0][1][0].endswith("+00:00")
 
 
 # ── 5. 查询接口 ──────────────────────────────────────────────────────────
@@ -269,6 +385,19 @@ def test_query_pod_spec_returns_parsed_spec():
                            "commit": lambda self: None})()
     ns["_get_conn"] = lambda: conn2
     assert ns["query_pod_spec"]("nope") is None
+
+    # 存量坏 JSON 回退为原始字符串，不 500
+    class BadCur(FakeCur):
+        def execute(self, sql, params):
+            pass
+
+        def fetchone(self):
+            return ("c", "ns", "1-pod", "not-json", "2026-12-15T10:00:00+00:00")
+
+    conn3 = type("C", (), {"cursor": lambda self: BadCur(),
+                           "commit": lambda self: None})()
+    ns["_get_conn"] = lambda: conn3
+    assert ns["query_pod_spec"]("u1")["spec"] == "not-json"
 
 
 def test_handler_pod_spec_validates_env_id():

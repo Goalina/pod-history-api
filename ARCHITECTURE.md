@@ -227,8 +227,8 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 | _updated_at | 首次写入时刻 |
 
 采集钩子：`_initial_scan`（启动时已存在的 Pod，含 Pending）与 `_watch_loop`（新事件）。
-内存 `_pod_spec_seen` 挡 MODIFIED 洪峰；写失败不记 seen，下个事件重试；跨重启幂等由
-`ON CONFLICT DO NOTHING` 保证。清理并入 `_cleanup_old_history`（30 天 / 6h / advisory lock）。
+内存 `_pod_spec_seen` 挡 MODIFIED 洪峰（记录写入时刻，达 1 万条按 30 天保留期修剪）；
+写失败不记 seen，下个事件重试；跨重启幂等由 `ON CONFLICT DO NOTHING` 保证。清理并入 `_cleanup_old_history`（30 天 / 6h / advisory lock）。
 
 ## 6. K8s API 最小权限
 

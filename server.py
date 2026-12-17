@@ -2185,7 +2185,20 @@ def _event_sync_loop():
 # Pod spec 快照（pod_spec_snapshot）
 # ──────────────────────────────────────────────────────────
 
-_pod_spec_seen: set = set()
+_pod_spec_seen: dict = {}   # uid -> 写入时刻 (time.time())
+_POD_SPEC_SEEN_MAX = 10000
+
+def _event_whitelisted(name: str, ns: str) -> bool:
+    """Pod 名白名单（与 Pod Event 完全同一口径）。"""
+    if not name or ns in SKIP_NS:
+        return False
+    return any(p.match(name) for p in _EVENT_PATTERNS)
+
+def _prune_pod_spec_seen(now: float | None = None):
+    """修剪超过保留期的 seen 记录（快照已被 30 天清理删掉，下次出现可重存）。"""
+    cutoff = (now if now is not None else time.time()) - RETENTION_DAYS * 86400
+    for uid in [u for u, ts in _pod_spec_seen.items() if ts < cutoff]:
+        _pod_spec_seen.pop(uid, None)
 
 def _sanitize_pod_spec(pod_dict: dict) -> dict:
     """剥 status/managedFields；annotations/labels 完整保留；env value 清空。"""
@@ -2210,9 +2223,7 @@ def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
     meta = pod_dict.get("metadata") or {}
     name = meta.get("name") or ""
     ns = meta.get("namespace") or ""
-    if not name or ns in SKIP_NS:
-        return None
-    if not any(p.match(name) for p in _EVENT_PATTERNS):
+    if not _event_whitelisted(name, ns):
         return None
     uid = meta.get("uid") or ""
     if not uid:
@@ -2254,19 +2265,20 @@ def _maybe_save_pod_spec(pod):
         meta = pod.metadata
         name = meta.name or ""
         ns = meta.namespace or ""
-        if not name or ns in SKIP_NS:
-            return
-        if not any(p.match(name) for p in _EVENT_PATTERNS):
+        if not _event_whitelisted(name, ns):
             return
         uid = meta.uid or ""
         if not uid or uid in _pod_spec_seen:
             return
-        pod_dict = k8s_client.ApiClient().sanitize_for_serialization(pod)
+        api_client = getattr(_k8s_core, "api_client", None) or k8s_client.ApiClient()
+        pod_dict = api_client.sanitize_for_serialization(pod)
         rec = _pod_spec_record(pod_dict, CLUSTER_ID)
         if rec is None:
             return
         _insert_pod_spec(rec)
-        _pod_spec_seen.add(uid)
+        _pod_spec_seen[uid] = time.time()
+        if len(_pod_spec_seen) >= _POD_SPEC_SEEN_MAX:
+            _prune_pod_spec_seen()
     except Exception as e:
         log.warning(f"保存 Pod spec 快照失败: {e}")
 
