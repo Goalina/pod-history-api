@@ -43,6 +43,7 @@ def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
             "annotations": {
                 "workflow-ref": "org/repo/.github/workflows/ci.yml@main",
                 "kubectl.kubernetes.io/last-applied-configuration": "{\"secret\":\"x\"}",
+                "ci.example.com/api-token": "leak-me",
             },
             "labels": {"run-id": "12345"},
             "managedFields": [{"manager": "kube-controller-manager"}],
@@ -58,6 +59,9 @@ def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
                     {"name": "FROM_SECRET",
                      "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
                 ],
+                "livenessProbe": {"httpGet": {"httpHeaders": [
+                    {"name": "Authorization", "value": "Bearer leak"},
+                ]}},
             }],
             "initContainers": [{
                 "name": "init",
@@ -76,11 +80,14 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
 
     assert "status" not in clean
     assert "managedFields" not in clean["metadata"]
-    # annotations / labels 完整保留，但 last-applied-configuration 必须剥掉
+    # annotations / labels 保留，但 last-applied 与敏感 key 必须剥掉
     assert clean["metadata"]["annotations"] == {
         "workflow-ref": "org/repo/.github/workflows/ci.yml@main"
     }, clean["metadata"]["annotations"]
     assert clean["metadata"]["labels"] == raw["metadata"]["labels"]
+    # probe 的 httpHeaders.value 清空
+    hdr = clean["spec"]["containers"][0]["livenessProbe"]["httpGet"]["httpHeaders"][0]
+    assert hdr == {"name": "Authorization", "value": ""}, hdr
     # env value 清空，key 与 valueFrom 保留
     envs = clean["spec"]["containers"][0]["env"]
     assert envs[0] == {"name": "TOKEN", "value": ""}, envs[0]
@@ -90,7 +97,9 @@ def test_sanitize_strips_status_managed_fields_and_masks_env():
     # 输入不被原地修改
     assert raw["metadata"]["managedFields"] == [{"manager": "kube-controller-manager"}]
     assert "kubectl.kubernetes.io/last-applied-configuration" in raw["metadata"]["annotations"]
+    assert raw["metadata"]["annotations"]["ci.example.com/api-token"] == "leak-me"
     assert raw["spec"]["containers"][0]["env"][0]["value"] == "secret-value"
+    assert raw["spec"]["containers"][0]["livenessProbe"]["httpGet"]["httpHeaders"][0]["value"] == "Bearer leak"
     assert raw["status"]["phase"] == "Pending"
 
 
@@ -203,10 +212,10 @@ def test_initial_scan_saves_spec_for_whitelisted_pod():
             staticmethod(lambda **kw: type("L", (), {"items": [pod]})()),
     })()
     ns["_extract_record"] = lambda _p: None
-    seen = []
-    ns["_maybe_save_pod_spec"] = lambda p: seen.append(p)
+    inserted = []
+    ns["_insert_pod_specs"] = lambda recs: inserted.extend(recs)
     ns["_initial_scan"]()
-    assert len(seen) == 1 and seen[0] is pod
+    assert len(inserted) == 1 and inserted[0]["env_id"] == "u-pending"
 
 
 def test_watch_loop_calls_maybe_save_pod_spec():
@@ -285,7 +294,8 @@ def test_init_db_creates_pod_spec_table_and_index():
     ns["_init_db"]()
     assert any("CREATE TABLE IF NOT EXISTS pod_spec_snapshot" in s for s in executed), executed
     assert any("ALTER TABLE pod_spec_snapshot SET" in s for s in executed), executed
-    assert any("idx_pod_spec_created" in s for s in executed), executed
+    assert any("idx_pod_spec_created" in s and "CONCURRENTLY" in s
+               for s in executed), executed
 
 
 def test_insert_uses_connection_pool():
@@ -317,6 +327,41 @@ def test_insert_uses_connection_pool():
     assert "commit" in executed and put == [False]
     sql, params = executed[0]
     assert "pod_spec_snapshot" in sql and params[0] == "u1"
+
+
+def test_insert_pod_specs_batch_uses_execute_values():
+    ns = _load_server_ns()
+    calls = []
+
+    class FakeExtras:
+        @staticmethod
+        def execute_values(cur, sql, rows, page_size=500):
+            calls.append((sql, rows, page_size))
+
+    ns["psycopg2"] = type("PG", (), {"extras": FakeExtras})()
+    conn = type("C", (), {"cursor": lambda self: type("Cur", (), {
+        "__enter__": lambda s: s, "__exit__": lambda s, *a: False})(),
+        "commit": lambda self: None})()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+    rec = {"env_id": "u1", "cluster": "c", "namespace": "ns", "name": "1-pod",
+           "spec": "{}", "created_at": "2026-12-15T10:00:00+00:00",
+           "_updated_at": "2026-12-15T10:00:00+00:00"}
+    ns["_insert_pod_specs"]([rec, {**rec, "env_id": "u2"}])
+    assert calls and "ON CONFLICT (env_id) DO NOTHING" in calls[0][0]
+    assert len(calls[0][1]) == 2 and calls[0][1][0][0] == "u1"
+
+
+def test_maybe_prune_pod_spec_seen_runs_at_interval():
+    ns = _load_server_ns()
+    now = 10_000_000.0
+    ns["_pod_spec_seen"].clear()
+    ns["_pod_spec_seen"].update({"old": now - 31 * 86400})
+    ns["_pod_spec_last_prune"] = now - 10  # 未到间隔，不修剪
+    ns["_maybe_prune_pod_spec_seen"](now)
+    assert "old" in ns["_pod_spec_seen"]
+    ns["_maybe_prune_pod_spec_seen"](now + 3600)
+    assert "old" not in ns["_pod_spec_seen"]
 
 
 # ── 4. 清理 ──────────────────────────────────────────────────────────────
@@ -417,13 +462,14 @@ def test_handler_pod_spec_validates_env_id():
             ok_calls.append((data, status))
             return data
 
-        def _err(self, msg, status=400, list_key="envs"):
-            err_calls.append((msg, status, list_key))
+        def _err(self, msg, status=400, list_key="envs", null_list=False):
+            err_calls.append((msg, status, list_key, null_list))
             return None
 
     h = FakeHandler()
     ns["Handler"]._pod_spec(h, {})
     assert err_calls and err_calls[0][1] == 400 and err_calls[0][2] == "spec"
+    assert err_calls[0][3] is True
 
     ns["query_pod_spec"] = lambda env_id: None
     ns["Handler"]._pod_spec(h, {"env_id": ["missing"]})

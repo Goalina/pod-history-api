@@ -616,8 +616,8 @@ _POD_SPEC_ALTER_SQL = (
     "autovacuum_analyze_scale_factor = 0.01)"
 )
 
-_POD_SPEC_INDEXES_SQL = [
-    "CREATE INDEX IF NOT EXISTS idx_pod_spec_created ON pod_spec_snapshot(created_at)",
+_POD_SPEC_INDEXES = [
+    ("idx_pod_spec_created", "pod_spec_snapshot(created_at)"),
 ]
 
 _POD_SPEC_REQUIRED_COLUMNS = {
@@ -628,6 +628,13 @@ _POD_SPEC_INSERT_SQL = """
     INSERT INTO pod_spec_snapshot
         (env_id, cluster, namespace, name, spec, created_at, _updated_at)
     VALUES (%s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (env_id) DO NOTHING
+"""
+
+_POD_SPEC_INSERT_MANY_SQL = """
+    INSERT INTO pod_spec_snapshot
+        (env_id, cluster, namespace, name, spec, created_at, _updated_at)
+    VALUES %s
     ON CONFLICT (env_id) DO NOTHING
 """
 
@@ -737,14 +744,14 @@ def _ensure_indexes(cur):
             log.error(f"索引 {name} 未就绪，本次跳过（相关查询可能变慢）")
 
 
-def _ensure_event_indexes(cur):
-    """event_history 索引自愈：CONCURRENTLY 构建，检测 indisvalid=false 后重建。
+def _ensure_named_indexes(cur, indexes, label: str):
+    """索引自愈：CONCURRENTLY 构建，检测 indisvalid=false 后重建。
 
     CREATE INDEX IF NOT EXISTS 永远不会修复并发构建失败留下的无效索引；
     planner 不采用它，查询会悄悄退化为全表扫。DDL 跑在迁移锁内的 autocommit
     连接上，同一时刻只有一个进程在建索引。
     """
-    for name, target in _EVENT_INDEXES:
+    for name, target in indexes:
         try:
             state = _index_state(cur, name)
             if state is True:
@@ -758,7 +765,13 @@ def _ensure_event_indexes(cur):
             if _index_state(cur, name) is not True:
                 log.error(f"索引 {name} 创建后仍无效，本次跳过")
         except Exception as e:
-            log.error(f"索引 {name} 处理失败（事件查询可能变慢）: {e}")
+            log.error(f"索引 {name} 处理失败（{label}可能变慢）: {e}")
+
+def _ensure_event_indexes(cur):
+    _ensure_named_indexes(cur, _EVENT_INDEXES, "事件查询")
+
+def _ensure_pod_spec_indexes(cur):
+    _ensure_named_indexes(cur, _POD_SPEC_INDEXES, "快照清理")
 
 def _try_migration_lock(mig) -> bool:
     """非阻塞尝试获取迁移 advisory lock，每次尝试都是独立短事务。
@@ -874,8 +887,7 @@ def _init_db():
                 with mig.cursor() as spec_cur:
                     spec_cur.execute(_POD_SPEC_TABLE_SQL)
                     spec_cur.execute(_POD_SPEC_ALTER_SQL)
-                    for sql in _POD_SPEC_INDEXES_SQL:
-                        spec_cur.execute(sql)
+                    _ensure_pod_spec_indexes(spec_cur)
                 with mig.cursor() as cur:
                     if not (_event_schema_ready(cur) and _pod_spec_schema_ready(cur)):
                         raise RuntimeError("event_history / pod_spec_snapshot 建表后仍不完整")
@@ -1672,13 +1684,34 @@ def _initial_scan():
     try:
         pods = _k8s_core.list_pod_for_all_namespaces(_request_timeout=60)
         count = 0
+        spec_batch = []
+
+        def flush_spec_batch():
+            if not spec_batch:
+                return
+            recs = list(spec_batch)
+            spec_batch.clear()
+            try:
+                _insert_pod_specs(recs)
+            except Exception as e:
+                log.warning(f"初始扫描保存 Pod spec 快照失败（{len(recs)} 条）: {e}")
+                return
+            now = time.time()
+            for r in recs:
+                _pod_spec_seen[r["env_id"]] = now
+            _maybe_prune_pod_spec_seen(now)
+
         for pod in pods.items:
-            # 初始扫描逐 Pod 落库可能较慢；刷新心跳避免 watchdog 误杀
+            # 初始扫描可能较慢；刷新心跳避免 watchdog 误杀
             _watcher_heartbeat = time.monotonic()
             if pod.metadata.namespace in SKIP_NS:
                 continue
             # 启动时已存在的白名单 Pod（含 Pending）先归档首次 spec 快照
-            _maybe_save_pod_spec(pod)
+            rec = _pod_spec_record_from_pod(pod)
+            if rec:
+                spec_batch.append(rec)
+                if len(spec_batch) >= 200:
+                    flush_spec_batch()
             phase = (pod.status.phase or "Unknown") if pod.status else "Unknown"
             if phase not in RUNNING_PHASES:
                 continue
@@ -1697,6 +1730,7 @@ def _initial_scan():
                 if phase == "Running":
                     _mark_running(pod.metadata.uid)
                 count += 1
+        flush_spec_batch()
         log.info(f"初始扫描完成，缓冲 {count} 条运行中记录")
     except Exception as e:
         log.error(f"初始扫描失败: {e}")
@@ -2029,9 +2063,7 @@ def _event_record(ev: dict, cluster: str) -> dict | None:
         return None
     name = io.get("name") or ""
     ns = io.get("namespace") or ""
-    if not name or ns in SKIP_NS:
-        return None
-    if not any(p.match(name) for p in _EVENT_PATTERNS):
+    if not _event_whitelisted(name, ns):
         return None
 
     meta = ev.get("metadata") or {}
@@ -2200,7 +2232,11 @@ def _event_sync_loop():
 # ──────────────────────────────────────────────────────────
 
 _pod_spec_seen: dict = {}   # uid -> 写入时刻 (time.time())
-_POD_SPEC_SEEN_MAX = 10000
+_POD_SPEC_PRUNE_INTERVAL = 3600
+_pod_spec_last_prune = time.time()
+# annotation 里明确敏感的词根；命中则整条删除（其余 annotations 完整保留）
+_SENSITIVE_ANNOTATION_RE = re.compile(
+    r"(token|secret|password|passwd|api[_-]?key)", re.I)
 
 def _event_whitelisted(name: str, ns: str) -> bool:
     """Pod 名白名单（与 Pod Event 完全同一口径）。"""
@@ -2214,19 +2250,33 @@ def _prune_pod_spec_seen(now: float | None = None):
     for uid in [u for u, ts in _pod_spec_seen.items() if ts < cutoff]:
         _pod_spec_seen.pop(uid, None)
 
+def _maybe_prune_pod_spec_seen(now: float | None = None):
+    """按小时触发修剪，避免每新增一个 Pod 就全量扫描 seen。"""
+    global _pod_spec_last_prune
+    now = time.time() if now is None else now
+    if now - _pod_spec_last_prune >= _POD_SPEC_PRUNE_INTERVAL:
+        _prune_pod_spec_seen(now)
+        _pod_spec_last_prune = now
+
 def _sanitize_pod_spec(pod_dict: dict) -> dict:
-    """剥 status/managedFields/last-applied-configuration；annotations/labels 保留；env value 清空。"""
-    clean = copy.deepcopy(pod_dict)
-    clean.pop("status", None)
+    """剥 status/managedFields/敏感 annotation；annotations/labels 其余保留；env value 清空。"""
+    # 只拷贝 metadata/spec（status 可能很大，不必深拷贝后再丢）
+    clean = {k: v for k, v in pod_dict.items() if k != "status"}
     meta = clean.get("metadata")
     if isinstance(meta, dict):
+        meta = copy.deepcopy(meta)
+        clean["metadata"] = meta
         meta.pop("managedFields", None)
-        # last-applied-configuration 含 kubectl apply 时的原始清单（明文 env 等）
         annotations = meta.get("annotations")
         if isinstance(annotations, dict):
+            # last-applied-configuration 含 kubectl apply 时的原始清单（明文 env 等）
             annotations.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+            for k in [k for k in annotations if _SENSITIVE_ANNOTATION_RE.search(k)]:
+                annotations.pop(k, None)
     spec = clean.get("spec")
     if isinstance(spec, dict):
+        spec = copy.deepcopy(spec)
+        clean["spec"] = spec
         for field in ("containers", "initContainers", "ephemeralContainers"):
             for c in spec.get(field) or []:
                 if not isinstance(c, dict):
@@ -2234,6 +2284,14 @@ def _sanitize_pod_spec(pod_dict: dict) -> dict:
                 for e in c.get("env") or []:
                     if isinstance(e, dict) and "value" in e:
                         e["value"] = ""
+                # probe 的 httpHeaders 常被用来带鉴权头
+                for pf in ("livenessProbe", "readinessProbe", "startupProbe"):
+                    probe = c.get(pf)
+                    http_get = probe.get("httpGet") if isinstance(probe, dict) else None
+                    if isinstance(http_get, dict):
+                        for h in http_get.get("httpHeaders") or []:
+                            if isinstance(h, dict) and "value" in h:
+                                h["value"] = ""
     return clean
 
 def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
@@ -2258,6 +2316,17 @@ def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
         "_updated_at": now_utc().isoformat(),
     }
 
+def _pod_spec_record_from_pod(pod) -> dict | None:
+    """V1Pod → 快照记录（白名单 / UID 校验后序列化）。"""
+    meta = pod.metadata
+    if not _event_whitelisted(meta.name or "", meta.namespace or ""):
+        return None
+    if not (meta.uid or ""):
+        return None
+    api_client = getattr(_k8s_core, "api_client", None) or k8s_client.ApiClient()
+    pod_dict = api_client.sanitize_for_serialization(pod)
+    return _pod_spec_record(pod_dict, CLUSTER_ID)
+
 def _insert_pod_spec(rec: dict):
     conn = _get_conn()
     try:
@@ -2273,6 +2342,27 @@ def _insert_pod_spec(rec: dict):
     else:
         _put_conn(conn)
 
+def _insert_pod_specs(recs: list):
+    """批量写入（初始扫描用）：一次事务 + execute_values，减少连接池往返。"""
+    if not recs:
+        return
+    rows = [
+        (r["env_id"], r["cluster"], r["namespace"], r["name"],
+         r["spec"], r["created_at"], r["_updated_at"])
+        for r in recs
+    ]
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(
+                cur, _POD_SPEC_INSERT_MANY_SQL, rows, page_size=500)
+        conn.commit()
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    else:
+        _put_conn(conn)
+
 def _maybe_save_pod_spec(pod):
     """watcher 收到 Pod 事件时调用：白名单 + 首次出现才落一份快照。
 
@@ -2281,25 +2371,20 @@ def _maybe_save_pod_spec(pod):
     """
     try:
         meta = pod.metadata
-        name = meta.name or ""
-        ns = meta.namespace or ""
-        if not _event_whitelisted(name, ns):
+        if not _event_whitelisted(meta.name or "", meta.namespace or ""):
             return
         uid = meta.uid or ""
         if not uid or uid in _pod_spec_seen:
             return
-        api_client = getattr(_k8s_core, "api_client", None) or k8s_client.ApiClient()
-        pod_dict = api_client.sanitize_for_serialization(pod)
-        rec = _pod_spec_record(pod_dict, CLUSTER_ID)
+        rec = _pod_spec_record_from_pod(pod)
         if rec is None:
             return
         _insert_pod_spec(rec)
-        _pod_spec_seen[uid] = time.time()
-        if len(_pod_spec_seen) >= _POD_SPEC_SEEN_MAX:
-            _prune_pod_spec_seen()
+        now = time.time()
+        _pod_spec_seen[uid] = now
+        _maybe_prune_pod_spec_seen(now)
     except Exception as e:
         log.warning(f"保存 Pod spec 快照失败: {e}")
-
 
 def _er_to_info(er) -> dict:
     """从 EphemeralRunner 对象提取工作流信息（仅保留非空字段）。"""
@@ -3362,6 +3447,7 @@ def query_pod_spec(env_id: str) -> dict | None:
     try:
         spec = json.loads(row[3])
     except (TypeError, ValueError):
+        log.warning(f"pod_spec_snapshot env_id={env_id} spec 不是合法 JSON，返回原始文本")
         spec = row[3]
     return {
         "env_id":     env_id,
@@ -3386,8 +3472,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode())
 
-    def _err(self, msg, status=400, list_key="envs"):
-        self._ok({"error": str(msg), "count": 0, list_key: []}, status)
+    def _err(self, msg, status=400, list_key="envs", null_list=False):
+        self._ok({"error": str(msg), "count": 0,
+                  list_key: None if null_list else []}, status)
 
     def log_message(self, fmt, *args):
         pass
@@ -3508,11 +3595,11 @@ class Handler(BaseHTTPRequestHandler):
         """GET /api/v1/pod/spec：按 env_id 取脱敏 Pod spec 快照。"""
         env_id = (params.get("env_id", [None])[0] or "").strip()
         if not env_id:
-            return self._err("env_id 为必填参数", list_key="spec")
+            return self._err("env_id 为必填参数", list_key="spec", null_list=True)
         rec = query_pod_spec(env_id)
         if rec is None:
             return self._err("未找到该 env_id 的 Pod spec 快照", status=404,
-                             list_key="spec")
+                             list_key="spec", null_list=True)
         return self._ok(rec)
 
     def do_OPTIONS(self):

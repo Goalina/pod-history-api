@@ -214,7 +214,7 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 ### 5.5 pod_spec_snapshot（Pod spec 快照）
 
 复用 watcher 已拿到的完整 Pod 对象，白名单同 `event_history`
-（`EVENT_POD_NAME_PATTERNS`，`-workflow` 与 `SKIP_NS` 排除），每个 `env_id` 只存
+（`EVENT_POD_NAME_PATTERNS` 默认只命中 `^\d+-pod$`/`^lease-env-`，`-workflow` 不命中，`SKIP_NS` 跳过），每个 `env_id` 只存
 **首次出现的一份**（`ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新）。
 仅成员集群采集（CP collector 无 Pod watcher）。
 
@@ -222,13 +222,15 @@ pod_history 一致（30 天，按 created_at 清理）。UPSERT 的 `queued_sinc
 |----|------|
 | env_id | Pod UID（主键，与 `pod_history.env_id` / `event_history.env_id` 对齐） |
 | cluster / namespace / name | 归属集群、命名空间、Pod 名 |
-| spec | 脱敏后的 Pod JSON 文本：剥 `status` / `metadata.managedFields` / annotation `kubectl.kubernetes.io/last-applied-configuration`；其余 `annotations`/`labels` 保留；容器 `env[].value` 置空（保留 key 与 `valueFrom`） |
+| spec | 脱敏后的 Pod JSON 文本：剥 `status` / `metadata.managedFields` / `last-applied-configuration` 及 key 含 token/secret/password/passwd/api-key 的 annotation；其余 `annotations`/`labels` 保留；容器 `env[].value` 与 probe `httpHeaders[].value` 置空（保留 key/name 与 `valueFrom`）；`command`/`args`/`volumes` 原样保留 |
 | created_at | Pod `creationTimestamp`（UTC ISO 8601 `+00:00`，清理按此列） |
 | _updated_at | 首次写入时刻 |
 
 采集钩子：`_initial_scan`（启动时已存在的 Pod，含 Pending）与 `_watch_loop`（新事件）。
-内存 `_pod_spec_seen` 挡 MODIFIED 洪峰（记录写入时刻，达 1 万条按 30 天保留期修剪）；
-写失败不记 seen，下个事件重试；跨重启幂等由 `ON CONFLICT DO NOTHING` 保证。清理并入 `_cleanup_old_history`（30 天 / 6h / advisory lock）；表带 aggressive autovacuum 参数（同 `event_history`）。
+内存 `_pod_spec_seen` 挡 MODIFIED 洪峰（记录写入时刻，每小时按 30 天保留期修剪）；
+写失败不记 seen，下个事件重试；跨重启幂等由 `ON CONFLICT DO NOTHING` 保证。
+`_initial_scan` 收集记录按 200 条一批 `execute_values` 写入；索引由 `_ensure_pod_spec_indexes`
+按 CONCURRENTLY + 无效索引自愈方式维护。清理并入 `_cleanup_old_history`（30 天 / 6h / advisory lock）；表带 aggressive autovacuum 参数（同 `event_history`）。
 
 ## 6. K8s API 最小权限
 
