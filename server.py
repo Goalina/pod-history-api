@@ -603,8 +603,18 @@ _POD_SPEC_TABLE_SQL = """
         spec        TEXT NOT NULL,
         created_at  TEXT NOT NULL,
         _updated_at TEXT NOT NULL
+    ) WITH (
+        autovacuum_vacuum_scale_factor  = 0.02,
+        autovacuum_analyze_scale_factor = 0.01
     )
 """
+
+# CREATE TABLE ... WITH 对已存在的表不生效，单独 ALTER 保证滚动升级后也生效
+_POD_SPEC_ALTER_SQL = (
+    "ALTER TABLE pod_spec_snapshot SET ("
+    "autovacuum_vacuum_scale_factor = 0.02, "
+    "autovacuum_analyze_scale_factor = 0.01)"
+)
 
 _POD_SPEC_INDEXES_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_pod_spec_created ON pod_spec_snapshot(created_at)",
@@ -863,6 +873,7 @@ def _init_db():
                 # Pod spec 快照表（新表，同上）
                 with mig.cursor() as spec_cur:
                     spec_cur.execute(_POD_SPEC_TABLE_SQL)
+                    spec_cur.execute(_POD_SPEC_ALTER_SQL)
                     for sql in _POD_SPEC_INDEXES_SQL:
                         spec_cur.execute(sql)
                 with mig.cursor() as cur:
@@ -1656,11 +1667,14 @@ def _reconcile():
 # ──────────────────────────────────────────────────────────
 
 def _initial_scan():
+    global _watcher_heartbeat
     log.info(f"初始扫描集群 [{CLUSTER_ID or 'local'}] 运行中 Pod …")
     try:
         pods = _k8s_core.list_pod_for_all_namespaces(_request_timeout=60)
         count = 0
         for pod in pods.items:
+            # 初始扫描逐 Pod 落库可能较慢；刷新心跳避免 watchdog 误杀
+            _watcher_heartbeat = time.monotonic()
             if pod.metadata.namespace in SKIP_NS:
                 continue
             # 启动时已存在的白名单 Pod（含 Pending）先归档首次 spec 快照

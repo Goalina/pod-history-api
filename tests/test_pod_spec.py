@@ -284,6 +284,7 @@ def test_init_db_creates_pod_spec_table_and_index():
     ns["_ensure_event_indexes"] = lambda _c: None
     ns["_init_db"]()
     assert any("CREATE TABLE IF NOT EXISTS pod_spec_snapshot" in s for s in executed), executed
+    assert any("ALTER TABLE pod_spec_snapshot SET" in s for s in executed), executed
     assert any("idx_pod_spec_created" in s for s in executed), executed
 
 
