@@ -1,0 +1,315 @@
+# Pod spec 快照（pod_spec_snapshot）单元测试。
+#
+# 与 test_event_sync.py 同一做法：exec server.py 到独立命名空间，只测纯逻辑
+# + fake DB，不依赖真实 K8s / Postgres。
+#
+# 运行：
+#     python3 tests/test_pod_spec.py
+#     pytest tests/test_pod_spec.py
+#
+# 覆盖：
+# 1. 脱敏：剥 status/managedFields，保留 annotations/labels，env value 清空
+# 2. 白名单：同 Pod Event（^\d+-pod$ / ^lease-env-），-workflow / SKIP_NS 拒绝
+# 3. 只存首次：seen 守卫 + ON CONFLICT DO NOTHING；写失败不推进 seen
+# 4. 清理：_cleanup_old_history 同步删 pod_spec_snapshot
+# 5. 查询：query_pod_spec / Handler._pod_spec
+import json
+import os
+
+os.environ.setdefault("MODE", "api")
+os.environ.setdefault("DATABASE_URL", "postgresql://unused@localhost/unused")
+
+_SERVER_PY = os.path.join(os.path.dirname(__file__), "..", "server.py")
+
+
+def _load_server_ns():
+    src = open(_SERVER_PY, encoding="utf-8").read()
+    src = src.replace("\n_init_db()\n", "\n# _init_db()  # neutralized for test\n")
+    ns = {"__name__": "server_under_test"}
+    exec(compile(src, "server.py", "exec"), ns)  # noqa: S102
+    return ns
+
+
+def _pod_dict(name="1582337754756571143-pod", ns="argo", uid="pod-uid-1",
+              creation="2026-12-15T10:00:00Z"):
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": ns,
+            "uid": uid,
+            "creationTimestamp": creation,
+            "annotations": {"workflow-ref": "org/repo/.github/workflows/ci.yml@main"},
+            "labels": {"run-id": "12345"},
+            "managedFields": [{"manager": "kube-controller-manager"}],
+            "resourceVersion": "999",
+        },
+        "spec": {
+            "nodeSelector": {"pool": "npu"},
+            "containers": [{
+                "name": "main",
+                "image": "swr.example/ci:latest",
+                "env": [
+                    {"name": "TOKEN", "value": "secret-value"},
+                    {"name": "FROM_SECRET",
+                     "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
+                ],
+            }],
+            "initContainers": [{
+                "name": "init",
+                "env": [{"name": "PASS", "value": "p"}],
+            }],
+        },
+        "status": {"phase": "Pending"},
+    }
+
+
+# ── 1. 脱敏 ──────────────────────────────────────────────────────────────
+def test_sanitize_strips_status_managed_fields_and_masks_env():
+    ns = _load_server_ns()
+    raw = _pod_dict()
+    clean = ns["_sanitize_pod_spec"](raw)
+
+    assert "status" not in clean
+    assert "managedFields" not in clean["metadata"]
+    # annotations / labels 必须完整保留
+    assert clean["metadata"]["annotations"] == raw["metadata"]["annotations"]
+    assert clean["metadata"]["labels"] == raw["metadata"]["labels"]
+    # env value 清空，key 与 valueFrom 保留
+    envs = clean["spec"]["containers"][0]["env"]
+    assert envs[0] == {"name": "TOKEN", "value": ""}, envs[0]
+    assert envs[1]["valueFrom"]["secretKeyRef"]["key"] == "k"
+    # initContainers 同样脱敏
+    assert clean["spec"]["initContainers"][0]["env"][0]["value"] == ""
+    # 输入不被原地修改
+    assert raw["metadata"]["managedFields"] == [{"manager": "kube-controller-manager"}]
+    assert raw["spec"]["containers"][0]["env"][0]["value"] == "secret-value"
+    assert raw["status"]["phase"] == "Pending"
+
+
+# ── 2. 白名单 / 记录构造 ─────────────────────────────────────────────────
+def test_pod_spec_record_whitelist_matches_event_whitelist():
+    ns = _load_server_ns()
+    for name in ["1582337754756571143-pod",
+                 "lease-env-fe6c0-480658cdc2ddd2cc17a934b6e40b96b3-main-0"]:
+        rec = ns["_pod_spec_record"](_pod_dict(name=name, uid="u-" + name), "cn12-001")
+        assert rec, name
+        assert rec["env_id"] == "u-" + name
+        assert rec["cluster"] == "cn12-001"
+        assert rec["namespace"] == "argo"
+        assert rec["name"] == name
+        assert rec["created_at"] == "2026-12-15T10:00:00+00:00", rec["created_at"]
+        spec = json.loads(rec["spec"])
+        assert "status" not in spec and "managedFields" not in spec["metadata"]
+
+    for name in ["runner-abc-workflow", "linux-aarch64-x-listener",
+                 "1582337754756571143-podx"]:
+        assert ns["_pod_spec_record"](_pod_dict(name=name), "c") is None, name
+    assert ns["_pod_spec_record"](_pod_dict(ns="kube-system"), "c") is None
+    # 无 uid 的 Pod 不能当 env_id 关联
+    assert ns["_pod_spec_record"](_pod_dict(uid=""), "c") is None
+
+
+# ── 3. 只存首次 + 失败重试 ───────────────────────────────────────────────
+def test_maybe_save_only_inserts_once_per_env_id():
+    ns = _load_server_ns()
+    saved = []
+    ns["_insert_pod_spec"] = lambda rec: saved.append(rec)
+
+    pod = ns["k8s_client"].V1Pod(
+        metadata=ns["k8s_client"].V1ObjectMeta(
+            name="1582337754756571143-pod", namespace="argo",
+            uid="pod-uid-1",
+            annotations={"workflow-ref": "x"},
+            labels={"run-id": "1"},
+            creation_timestamp="2026-12-15T10:00:00Z",
+            managed_fields=[ns["k8s_client"].V1ManagedFieldsEntry(manager="m")],
+        ),
+        spec=ns["k8s_client"].V1PodSpec(
+            containers=[ns["k8s_client"].V1Container(
+                name="main", image="img",
+                env=[ns["k8s_client"].V1EnvVar(name="TOKEN", value="secret")],
+            )],
+        ),
+    )
+    ns["_maybe_save_pod_spec"](pod)
+    ns["_maybe_save_pod_spec"](pod)
+    assert len(saved) == 1, f"同一 env_id 只能写一次，实际 {len(saved)}"
+    spec = json.loads(saved[0]["spec"])
+    assert spec["spec"]["containers"][0]["env"][0]["value"] == ""
+    assert spec["metadata"]["annotations"] == {"workflow-ref": "x"}
+
+    # 非白名单 Pod 不写
+    other = ns["k8s_client"].V1Pod(metadata=ns["k8s_client"].V1ObjectMeta(
+        name="runner-abc-workflow", namespace="argo", uid="u-2"))
+    ns["_maybe_save_pod_spec"](other)
+    assert len(saved) == 1
+
+
+def test_maybe_save_failure_not_marked_seen():
+    ns = _load_server_ns()
+    attempts = {"n": 0}
+
+    def boom(_rec):
+        attempts["n"] += 1
+        raise RuntimeError("db down")
+
+    ns["_insert_pod_spec"] = boom
+    pod = ns["k8s_client"].V1Pod(metadata=ns["k8s_client"].V1ObjectMeta(
+        name="1-pod", namespace="argo", uid="u-retry",
+        creation_timestamp="2026-12-15T10:00:00Z"))
+    ns["_maybe_save_pod_spec"](pod)  # 吞掉异常，不杀 watcher
+    ns["_maybe_save_pod_spec"](pod)
+    assert attempts["n"] == 2, "写失败不能标记已存，下一事件必须重试"
+
+
+def test_insert_sql_is_first_only():
+    ns = _load_server_ns()
+    assert "ON CONFLICT (env_id) DO NOTHING" in ns["_POD_SPEC_INSERT_SQL"]
+
+
+def test_insert_uses_connection_pool():
+    ns = _load_server_ns()
+    executed = []
+
+    class FakeCur:
+        def execute(self, sql, params):
+            executed.append((sql, params))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    conn = type("C", (), {
+        "cursor": lambda self: FakeCur(),
+        "commit": lambda self: executed.append("commit"),
+    })()
+    put = []
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: put.append(error)
+    ns["_insert_pod_spec"]({
+        "env_id": "u1", "cluster": "c", "namespace": "ns", "name": "1-pod",
+        "spec": "{}", "created_at": "2026-12-15T10:00:00+00:00",
+        "_updated_at": "2026-12-15T10:00:00+00:00",
+    })
+    assert "commit" in executed and put == [False]
+    sql, params = executed[0]
+    assert "pod_spec_snapshot" in sql and params[0] == "u1"
+
+
+# ── 4. 清理 ──────────────────────────────────────────────────────────────
+def test_cleanup_old_history_also_deletes_pod_spec():
+    ns = _load_server_ns()
+    statements = []
+
+    class FakeCur:
+        rowcount = 0
+
+        def execute(self, sql, params=None):
+            statements.append(sql)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    conn = type("C", (), {
+        "cursor": lambda self: FakeCur(),
+        "commit": lambda self: None,
+    })()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+    ns["_cleanup_old_history"]()
+    assert any("pod_spec_snapshot" in s and "DELETE" in s for s in statements), statements
+
+
+# ── 5. 查询接口 ──────────────────────────────────────────────────────────
+def test_query_pod_spec_returns_parsed_spec():
+    ns = _load_server_ns()
+    row = ("cn12-001", "argo", "1-pod",
+           json.dumps({"metadata": {"name": "1-pod"}}),
+           "2026-12-15T10:00:00+00:00")
+
+    class FakeCur:
+        def execute(self, sql, params):
+            assert "pod_spec_snapshot" in sql and params == ("u1",)
+
+        def fetchone(self):
+            return row
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    conn = type("C", (), {"cursor": lambda self: FakeCur(),
+                          "commit": lambda self: None})()
+    ns["_get_conn"] = lambda: conn
+    ns["_put_conn"] = lambda c, error=False: None
+    got = ns["query_pod_spec"]("u1")
+    assert got["env_id"] == "u1"
+    assert got["cluster"] == "cn12-001"
+    assert got["spec"] == {"metadata": {"name": "1-pod"}}
+    assert got["created_at"] == "2026-12-15T10:00:00+00:00"
+
+    # 不存在 → None
+    class EmptyCur(FakeCur):
+        def execute(self, sql, params):
+            assert "pod_spec_snapshot" in sql
+
+        def fetchone(self):
+            return None
+
+    conn2 = type("C", (), {"cursor": lambda self: EmptyCur(),
+                           "commit": lambda self: None})()
+    ns["_get_conn"] = lambda: conn2
+    assert ns["query_pod_spec"]("nope") is None
+
+
+def test_handler_pod_spec_validates_env_id():
+    ns = _load_server_ns()
+    ok_calls = []
+    err_calls = []
+
+    class FakeHandler:
+        def _ok(self, data, status=200):
+            ok_calls.append((data, status))
+            return data
+
+        def _err(self, msg, status=400, list_key="envs"):
+            err_calls.append((msg, status, list_key))
+            return None
+
+    h = FakeHandler()
+    ns["Handler"]._pod_spec(h, {})
+    assert err_calls and err_calls[0][1] == 400 and err_calls[0][2] == "spec"
+
+    ns["query_pod_spec"] = lambda env_id: None
+    ns["Handler"]._pod_spec(h, {"env_id": ["missing"]})
+    assert err_calls[-1][1] == 404
+
+    ns["query_pod_spec"] = lambda env_id: {"env_id": env_id, "spec": {}}
+    ns["Handler"]._pod_spec(h, {"env_id": ["u1"]})
+    assert ok_calls and ok_calls[-1][0]["env_id"] == "u1"
+
+
+if __name__ == "__main__":
+    import traceback
+    failed = 0
+    fns = [(k, v) for k, v in sorted(globals().items())
+           if k.startswith("test_") and callable(v)]
+    for name, fn in fns:
+        try:
+            fn()
+            print(f"  PASS {name}")
+        except Exception:
+            failed += 1
+            print(f"  FAIL {name}")
+            traceback.print_exc()
+    print("OK" if not failed else f"{failed} FAILED")
+    raise SystemExit(1 if failed else 0)

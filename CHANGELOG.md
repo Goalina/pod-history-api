@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ## [Unreleased]
 
 ### Added
+- 新增 Pod spec 快照归档与查询（`pod_spec_snapshot` + `GET /api/v1/pod/spec`，issue #72）：
+  - 复用 watcher 已有 Pod 对象，不新增采集通道；白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`-workflow` 与 `SKIP_NS` 排除）；仅成员集群采集（CP collector 无 Pod watcher）
+  - 每个 `env_id`（Pod UID）只存**首次出现的一份**：`INSERT ... ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新；内存 `_pod_spec_seen` 挡 MODIFIED 洪峰，写失败不记 seen 下个事件重试，异常吞掉不杀 watcher；采集钩子挂在 `_initial_scan`（含 Pending）与 `_watch_loop`
+  - 脱敏：剥 `status` 与 `metadata.managedFields`；**`annotations`/`labels` 完整保留**；`containers`/`initContainers`/`ephemeralContainers` 的 `env[].value` 置空（保留 key 与 `valueFrom`）
+  - 清理并入 `_cleanup_old_history`（`RETENTION_DAYS` 默认 30 天、每 6h、advisory lock 单进程），按 `created_at`（Pod `creationTimestamp`）删除，新增 `idx_pod_spec_created` 索引
+  - 新接口 `GET /api/v1/pod/spec?env_id=<Pod UID>`：返回解析后的脱敏 `spec` 对象；缺 `env_id` → 400，无快照 → 404，错误键 `spec`
+  - 实测容量（2026-12-17）：脱敏后 ~24KB/份，白名单增量 ~2,400/天，30 天约 7.5 万份 ≈ 1.8GB 原始 / ~0.5GB 落盘（TOAST 压缩），占 20Gi pg PVC 约 2–9%
 - 新增 `wlcb-002` 集群 collector（Vault key `wlcb002`，新 key 起干净名字不带历史 `ascend` 前缀）：A5 世代集群（11 节点 / 8×8 卡 Ascend950DT 96G / karmada 成员 / ephemeralrunners CRD 已装）。端点 `116.204.93.19:6443` 经白名单放行（面板机 `119.8.52.77` + 006 集群 NAT 出口 EIP 池）；证书 SAN 含端点 IP，**kubeconfig 走 CA 正规校验**（区别于 sh-002/wlcb-001 的 insecure 模式）。身份 `arc-history:pod-history-collector`（最小权限：pods list/watch、nodes list、events list、ephemeralrunners get/list），上线前置的 SA/RBAC/token 已线上创建并验证
 - 新增 Pod Event 归档与查询（`event_history` + `GET /api/v1/pod/events`）：
   - collector / standalone（含 `ER_CROSS_ENRICH_ONLY` 的 karmada-cp 分支）新增 `event-sync` 线程，每 `EVENT_SYNC_INTERVAL`（默认 300s）全量 LIST Pod Event。用轮询而非 watch：Event 独立于 Pod、TTL 约 1h，level-triggered 即可，不需要 resourceVersion 回放；代价是停机超过 TTL 会永久丢数

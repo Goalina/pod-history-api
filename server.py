@@ -11,6 +11,7 @@ Pod 历史记录服务 — GET /api/v1/envs/history
 """
 
 import base64
+import copy
 import json
 import logging
 import os
@@ -590,6 +591,36 @@ _EVENT_UPSERT_SQL = """
         _updated_at = EXCLUDED._updated_at
 """
 
+# ── Pod spec 快照（pod_spec_snapshot）────────────────────────────────────
+# 复用 watcher 已拿到的 Pod 对象，白名单同 Pod Event；每个 env_id 只存首次一份
+# （ON CONFLICT DO NOTHING），不版本化。spec 为脱敏后的 Pod JSON 文本。
+_POD_SPEC_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS pod_spec_snapshot (
+        env_id      TEXT PRIMARY KEY,
+        cluster     TEXT NOT NULL DEFAULT '',
+        namespace   TEXT NOT NULL DEFAULT '',
+        name        TEXT NOT NULL,
+        spec        TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        _updated_at TEXT NOT NULL
+    )
+"""
+
+_POD_SPEC_INDEXES_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_pod_spec_created ON pod_spec_snapshot(created_at)",
+]
+
+_POD_SPEC_REQUIRED_COLUMNS = {
+    "env_id", "cluster", "namespace", "name", "spec", "created_at", "_updated_at",
+}
+
+_POD_SPEC_INSERT_SQL = """
+    INSERT INTO pod_spec_snapshot
+        (env_id, cluster, namespace, name, spec, created_at, _updated_at)
+    VALUES (%s, %s, %s, %s, %s, %s, %s)
+    ON CONFLICT (env_id) DO NOTHING
+"""
+
 _CAPACITY_UPSERT_SQL = """
     INSERT INTO cluster_card_snapshot
         (cluster, snapshot_time, total_cards, used_cards, node_count, nodes, status, error, _updated_at)
@@ -761,6 +792,16 @@ def _event_schema_ready(cur) -> bool:
     return cur.fetchone()[0] == len(_EVENT_REQUIRED_COLUMNS)
 
 
+def _pod_spec_schema_ready(cur) -> bool:
+    """pod_spec_snapshot 是否已存在且具备所有必需列。"""
+    cur.execute(
+        "SELECT count(*) FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'pod_spec_snapshot' "
+        "AND column_name = ANY(%s)",
+        (list(_POD_SPEC_REQUIRED_COLUMNS),),
+    )
+    return cur.fetchone()[0] == len(_POD_SPEC_REQUIRED_COLUMNS)
+
 def _init_db():
     global _pool
     if not DATABASE_URL:
@@ -778,7 +819,8 @@ def _init_db():
             # 不能盲目跳过：先校验列是否齐全，缺列则快速失败让 K8s 重启重试，
             # 避免带着缺列的 schema 对外服务。
             with mig.cursor() as cur:
-                ready = _schema_ready(cur) and _event_schema_ready(cur)
+                ready = (_schema_ready(cur) and _event_schema_ready(cur)
+                         and _pod_spec_schema_ready(cur))
             if not ready:
                 raise RuntimeError("获取迁移锁超时且 schema 不完整，重启重试")
             log.warning("获取迁移锁超时，schema 已就绪，跳过本次迁移（索引由其它副本构建）")
@@ -818,9 +860,14 @@ def _init_db():
                     evt_cur.execute(_EVENT_TABLE_SQL)
                     evt_cur.execute(_EVENT_ALTER_SQL)
                     _ensure_event_indexes(evt_cur)
+                # Pod spec 快照表（新表，同上）
+                with mig.cursor() as spec_cur:
+                    spec_cur.execute(_POD_SPEC_TABLE_SQL)
+                    for sql in _POD_SPEC_INDEXES_SQL:
+                        spec_cur.execute(sql)
                 with mig.cursor() as cur:
-                    if not _event_schema_ready(cur):
-                        raise RuntimeError("event_history 建表后仍不完整")
+                    if not (_event_schema_ready(cur) and _pod_spec_schema_ready(cur)):
+                        raise RuntimeError("event_history / pod_spec_snapshot 建表后仍不完整")
             finally:
                 with mig.cursor() as unlock:
                     unlock.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK_KEY,))
@@ -1360,6 +1407,9 @@ def _watch_loop():
                 if ns in SKIP_NS:
                     continue
 
+                # 白名单 Pod 首次出现时归档一份脱敏 spec 快照（同 Pod Event 白名单）
+                _maybe_save_pod_spec(pod)
+
                 if phase in TERMINAL_PHASES:
                     if _is_terminal(uid):
                         continue
@@ -1613,6 +1663,8 @@ def _initial_scan():
         for pod in pods.items:
             if pod.metadata.namespace in SKIP_NS:
                 continue
+            # 启动时已存在的白名单 Pod（含 Pending）先归档首次 spec 快照
+            _maybe_save_pod_spec(pod)
             phase = (pod.status.phase or "Unknown") if pod.status else "Unknown"
             if phase not in RUNNING_PHASES:
                 continue
@@ -1664,12 +1716,18 @@ def _cleanup_old_history():
                 (cutoff.isoformat(),),
             )
             deleted_bind = cur.rowcount
+            cur.execute(
+                "DELETE FROM pod_spec_snapshot WHERE created_at < %s",
+                (cutoff.isoformat(),),
+            )
+            deleted_spec = cur.rowcount
         conn.commit()
-        if deleted or deleted_cap or deleted_bind:
+        if deleted or deleted_cap or deleted_bind or deleted_spec:
             log.info(
                 f"清理历史: pod_history {deleted} 条, "
                 f"cluster_card_snapshot {deleted_cap} 条, "
-                f"binding_history {deleted_bind} 条（{cutoff.isoformat()} 之前）"
+                f"binding_history {deleted_bind} 条, "
+                f"pod_spec_snapshot {deleted_spec} 条（{cutoff.isoformat()} 之前）"
             )
     except Exception as e:
         log.error(f"清理历史失败: {e}")
@@ -2121,6 +2179,96 @@ def _event_sync_loop():
         finally:
             _event_heartbeat = time.monotonic()
         time.sleep(EVENT_SYNC_INTERVAL)
+
+
+# ──────────────────────────────────────────────────────────
+# Pod spec 快照（pod_spec_snapshot）
+# ──────────────────────────────────────────────────────────
+
+_pod_spec_seen: set = set()
+
+def _sanitize_pod_spec(pod_dict: dict) -> dict:
+    """剥 status/managedFields；annotations/labels 完整保留；env value 清空。"""
+    clean = copy.deepcopy(pod_dict)
+    clean.pop("status", None)
+    meta = clean.get("metadata")
+    if isinstance(meta, dict):
+        meta.pop("managedFields", None)
+    spec = clean.get("spec")
+    if isinstance(spec, dict):
+        for field in ("containers", "initContainers", "ephemeralContainers"):
+            for c in spec.get(field) or []:
+                if not isinstance(c, dict):
+                    continue
+                for e in c.get("env") or []:
+                    if isinstance(e, dict) and "value" in e:
+                        e["value"] = ""
+    return clean
+
+def _pod_spec_record(pod_dict: dict, cluster: str) -> dict | None:
+    """Pod 原始 dict → 快照记录；白名单同 Pod Event（_EVENT_PATTERNS + SKIP_NS）。"""
+    meta = pod_dict.get("metadata") or {}
+    name = meta.get("name") or ""
+    ns = meta.get("namespace") or ""
+    if not name or ns in SKIP_NS:
+        return None
+    if not any(p.match(name) for p in _EVENT_PATTERNS):
+        return None
+    uid = meta.get("uid") or ""
+    if not uid:
+        return None
+    created = _event_ts(meta.get("creationTimestamp")) or now_utc().isoformat()
+    clean = _sanitize_pod_spec(pod_dict)
+    return {
+        "env_id":     uid,
+        "cluster":    cluster or "",
+        "namespace":  ns,
+        "name":       name,
+        "spec":       json.dumps(clean, ensure_ascii=False, separators=(",", ":")),
+        "created_at": created,
+        "_updated_at": now_utc().isoformat(),
+    }
+
+def _insert_pod_spec(rec: dict):
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_POD_SPEC_INSERT_SQL, (
+                rec["env_id"], rec["cluster"], rec["namespace"], rec["name"],
+                rec["spec"], rec["created_at"], rec["_updated_at"],
+            ))
+        conn.commit()
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    else:
+        _put_conn(conn)
+
+def _maybe_save_pod_spec(pod):
+    """watcher 收到 Pod 事件时调用：白名单 + 首次出现才落一份快照。
+
+    seen 集合挡住 MODIFIED 洪峰反复打 DB；跨重启幂等由 ON CONFLICT DO NOTHING
+    保证。写失败不记 seen，下个事件重试；异常吞掉不杀 watcher。
+    """
+    try:
+        meta = pod.metadata
+        name = meta.name or ""
+        ns = meta.namespace or ""
+        if not name or ns in SKIP_NS:
+            return
+        if not any(p.match(name) for p in _EVENT_PATTERNS):
+            return
+        uid = meta.uid or ""
+        if not uid or uid in _pod_spec_seen:
+            return
+        pod_dict = k8s_client.ApiClient().sanitize_for_serialization(pod)
+        rec = _pod_spec_record(pod_dict, CLUSTER_ID)
+        if rec is None:
+            return
+        _insert_pod_spec(rec)
+        _pod_spec_seen.add(uid)
+    except Exception as e:
+        log.warning(f"保存 Pod spec 快照失败: {e}")
 
 
 def _er_to_info(er) -> dict:
@@ -3161,6 +3309,39 @@ def query_events(start_time: datetime, end_time: datetime, name: str = None,
             "message", "count", "first_seen", "last_seen")
     return [dict(zip(cols, row)) for row in rows]
 
+
+def query_pod_spec(env_id: str) -> dict | None:
+    """按 env_id 取首次归档的脱敏 Pod spec 快照。"""
+    conn = _get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT cluster, namespace, name, spec, created_at "
+                "FROM pod_spec_snapshot WHERE env_id = %s",
+                (env_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception:
+        _put_conn(conn, error=True)
+        raise
+    else:
+        _put_conn(conn)
+    if not row:
+        return None
+    try:
+        spec = json.loads(row[3])
+    except (TypeError, ValueError):
+        spec = row[3]
+    return {
+        "env_id":     env_id,
+        "cluster":    row[0],
+        "namespace":  row[1],
+        "name":       row[2],
+        "created_at": row[4],
+        "spec":       spec,
+    }
+
 # ──────────────────────────────────────────────────────────
 # HTTP Handler（api / standalone 模式）
 # ──────────────────────────────────────────────────────────
@@ -3293,6 +3474,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._ok({"count": len(events), "limit": limit,
                          "offset": offset, "events": events})
 
+    def _pod_spec(self, params):
+        """GET /api/v1/pod/spec：按 env_id 取脱敏 Pod spec 快照。"""
+        env_id = (params.get("env_id", [None])[0] or "").strip()
+        if not env_id:
+            return self._err("env_id 为必填参数", list_key="spec")
+        rec = query_pod_spec(env_id)
+        if rec is None:
+            return self._err("未找到该 env_id 的 Pod spec 快照", status=404,
+                             list_key="spec")
+        return self._ok(rec)
+
     def do_OPTIONS(self):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -3332,6 +3524,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/pod/events":
             return self._pod_events(params)
+
+        if path == "/api/v1/pod/spec":
+            return self._pod_spec(params)
 
         # 远程集群代理：/api/v1/envs/history/<cluster>
         # 只在配置了该集群时才接管，避免遮挡未来的本地子路由（如 /github）
