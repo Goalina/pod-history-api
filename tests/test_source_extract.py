@@ -123,3 +123,48 @@ if __name__ == "__main__":
         t()
         print(f"  PASS  {t.__name__}")
     print(f"\n{len(tests)} tests passed ✅")
+
+
+# ─── atomgit-runner：octopus runner-set 档位标记（2026-12-22 需求） ────────
+
+def test_octopus_runner_pod_classified_as_atomgit_runner():
+    """karc 平台侧 runnerset-<hash>（无 job-run-id，带 runner-set-name annotation）
+    → source=atomgit-runner，ext 带档位名（此前落 unknown、档位信息丢失）。"""
+    pod = _make_pod(
+        {"octopus.io/runner-set-name": "310p-3-test",
+         "octopus.io/runner-set-id": "64c987936c0b4e198ec98def9fec52c0",
+         "octopus.io/project-id": "fb916695efc9438c9155ec6f385e9e73"},
+        {}, name="runnerset-6513851468044fb49673f593980c192f")
+    rec = _extract_record(pod)
+    assert rec["source"] == "atomgit-runner"
+    ext = rec["extend_env_comments"]
+    assert ext["runner_set_name"] == "310p-3-test"
+    assert ext["project_id"] == "fb916695efc9438c9155ec6f385e9e73"
+
+
+def test_octopus_runner_set_name_label_fallback():
+    """runner-set-name 只在 label 上时（annotation 缺失）同样识别并兜底进 ext。"""
+    pod = _make_pod({}, {"octopus.io/runner-set-name": "kubernetes-public"},
+                    name="runnerset-xyz")
+    rec = _extract_record(pod)
+    assert rec["source"] == "atomgit-runner"
+    assert rec["extend_env_comments"]["runner_set_name"] == "kubernetes-public"
+
+
+def test_octopus_job_pod_gains_runner_set_name():
+    """atomgit-action 作业 pod 的 runner-set-name annotation → ext.runner_set_name。"""
+    pod = _make_pod(
+        {"octopus.io/job-run-id": "f7f620a24280441b8ab1b5a6d749219c_1584988494571114497",
+         "octopus.io/runner-set-name": "default-npu-1",
+         "octopus.io/pc-repository": "Ascend/pytorch"},
+        {}, name="1584988494571114497-pod")
+    rec = _extract_record(pod)
+    assert rec["source"] == "atomgit-action"
+    assert rec["extend_env_comments"]["runner_set_name"] == "default-npu-1"
+
+
+def test_plain_pod_stays_unknown():
+    """无任何 octopus 标记的 pod 不受影响（source=unknown）。"""
+    pod = _make_pod({}, {}, name="buildkitd-abc")
+    rec = _extract_record(pod)
+    assert rec["source"] == "unknown"

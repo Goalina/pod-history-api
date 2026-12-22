@@ -1085,6 +1085,8 @@ _OCTOPUS_ANNOTATION_MAP = {
     "octopus.io/project-id":          "project_id",
     "octopus.io/pc-pr-number":        "pr_number",
     "octopus.io/pc-pr-head-sha":      "pr_head_sha",
+    # 作业 pod 也带（karc 平台侧打的档位标记）；runner pod 侧见 source=atomgit-runner
+    "octopus.io/runner-set-name":     "runner_set_name",
 }
 
 # Buildkite（agent-stack-k8s）CI pod 的构建元数据：直接从 Pod annotation/label 读，无需额外 K8s API
@@ -1289,6 +1291,11 @@ def _extract_record(pod) -> dict | None:
     # 判断 source，按可靠的 label/annotation，不依赖名字
     if annotations.get("octopus.io/job-run-id"):
         source = "atomgit-action"
+    elif (annotations.get("octopus.io/runner-set-name")
+          or labels.get("octopus.io/runner-set-name")):
+        # karc 平台侧的 runner pod（名字形如 runnerset-<hash>，无 job-run-id）：
+        # 之前落 unknown，档位信息丢失。识别出来单列 source，按 runner-set 统计
+        source = "atomgit-runner"
     elif labels.get("actions-ephemeral-runner") == "True" or labels.get("runner-pod"):
         source = "github-action"
     elif labels.get("buildkite.com/job-uuid") or annotations.get("buildkite.com/pipeline-slug"):
@@ -1298,13 +1305,21 @@ def _extract_record(pod) -> dict | None:
 
     # Octopus/AtomGit CI pod 直接从 annotation 读 extend_env_comments
     # ARC workflow pod 由 _sync_ephemeral_runners 异步填充，_extract_record 时先置空
-    if source == "atomgit-action":
+    if source in ("atomgit-action", "atomgit-runner"):
         extend_env_comments = {
             v: annotations[k]
             for k, v in _OCTOPUS_ANNOTATION_MAP.items()
             if annotations.get(k)
         }
-        log.info(f"  AtomGit CI pod {meta.name}: job={extend_env_comments.get('job_display_name', '')}")
+        if source == "atomgit-runner":
+            # runner-set-name 只在 label 上时（annotation 缺失）兜底
+            rsn = (labels.get("octopus.io/runner-set-name")
+                   or annotations.get("octopus.io/runner-set-name") or "")
+            if rsn and not extend_env_comments.get("runner_set_name"):
+                extend_env_comments["runner_set_name"] = rsn
+            log.info(f"  AtomGit runner pod {meta.name}: set={extend_env_comments.get('runner_set_name', '')}")
+        else:
+            log.info(f"  AtomGit CI pod {meta.name}: job={extend_env_comments.get('job_display_name', '')}")
     elif source == "buildkite":
         # Buildkite CI pod 直接从 annotation/label 读构建元数据
         extend_env_comments = {

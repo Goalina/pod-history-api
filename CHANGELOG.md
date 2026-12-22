@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ## [Unreleased]
 
 ### Added
+- 新增 `source=atomgit-runner`（karc 平台侧 octopus runner pod，名字形如 `runnerset-<hash>`）：识别 annotation/label `octopus.io/runner-set-name`（无 `octopus.io/job-run-id`）的 pod，此前落 `unknown`、档位信息丢失；ext 带 `runner_set_name`（及同 annotation 家族的 `project_id` 等）。同时 `atomgit-action` 作业 pod 的 ext 新增 `runner_set_name` 字段（`octopus.io/runner-set-name` annotation，值如 `default-npu-1`，标识作业所属 runner-set 档位，fedsched 派单按它校验）。历史已落 `unknown` 的 runnerset pod 在下一轮对账/重启初始扫描时自动重分类
 - 新增 Pod spec 快照归档与查询（`pod_spec_snapshot` + `GET /api/v1/pod/spec`，issue #72）：
   - 复用 watcher 已有 Pod 对象，不新增采集通道；白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`-workflow` 不命中，`SKIP_NS` 跳过）；仅成员集群采集（CP collector 无 Pod watcher）
   - 每个 `env_id`（Pod UID）只存**首次出现的一份**：`INSERT ... ON CONFLICT (env_id) DO NOTHING`，不版本化、不随 MODIFIED 更新；内存 `_pod_spec_seen` 挡 MODIFIED 洪峰（记录写入时刻，每小时按 30 天保留期修剪，复用 `_k8s_core.api_client` 序列化），写失败不记 seen 下个事件重试，异常吞掉不杀 watcher；采集钩子挂在 `_initial_scan`（含 Pending）与 `_watch_loop`；`created_at` 早于保留期 cutoff 的 Pod 直接跳过
