@@ -193,6 +193,9 @@ _REMOTE_SOCK_TIMEOUT = int(os.environ.get("REMOTE_HISTORY_TIMEOUT", "30"))  # �
 # 底层 K8s 调用各有 _request_timeout，这里是兜底——单集群挂死不拖垮整个聚合请求
 _REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "75"))
 _REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT", "15"))
+# 握手超时熔断冷却（秒）：该窗口内同一目标直接 fail-fast，限制看门线程泄漏速率
+_REMOTE_PF_COOLDOWN = int(os.environ.get("REMOTE_PF_COOLDOWN", "60"))
+_PF_HANDSHAKE_COOLDOWN: dict = {}
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -325,7 +328,16 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     # _request_timeout 传给 create_websocket（review #76 二轮：参数无效，握手仍可能
     # 永久挂起）。daemon 线程 + join 超时兜底：超时即放弃（泄漏一个 daemon 线程，
     # 不阻塞请求线程；ThreadingHTTPServer 的入站线程必须能返回）。
-    _pf_box = {}
+    # 握手熔断：上次握手超时的目标 60s 内直接 fail-fast，不再发起握手——
+    # 永久挂起的目标每请求泄漏一个看门线程（无法取消线程本身），熔断把
+    # 泄漏速率限制为"每目标每分钟至多 1 个"（review #76 四轮）
+    _pf_path = target.get("kubeconfig") or ""
+    _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path, 0)
+    if time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
+        raise TimeoutError("portforward handshake cooldown")
+
+    _pf_box = {"pf": None, "err": None, "abandoned": False}
+    _pf_lock = threading.Lock()
 
     def _pf_worker():
         try:
@@ -334,27 +346,34 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
                 pod, ns, ports=str(port), _preload_content=False,
             )
         except Exception as e:
-            _pf_box["err"] = e
+            with _pf_lock:
+                _pf_box["err"] = e
             return
-        if _pf_box.get("abandoned"):
-            # 主线程已超时放弃：晚到的隧道立即关闭，避免 websocket/fd 泄漏
-            # （review #76 三轮：join 超时后无人 close 的问题）
-            try:
-                pf.close()
-            except Exception:
+        with _pf_lock:
+            if _pf_box["abandoned"]:
+                # 主线程已超时放弃：锁内确认后锁外关闭，避免 websocket/fd 泄漏
                 pass
-            return
-        _pf_box["pf"] = pf
+            else:
+                _pf_box["pf"] = pf
+                return
+        try:
+            pf.close()
+        except Exception:
+            pass
 
     _pf_t = threading.Thread(target=_pf_worker, daemon=True)
     _pf_t.start()
     _pf_t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
-    if "pf" not in _pf_box:
-        if "err" in _pf_box:
-            raise _pf_box["err"]
-        _pf_box["abandoned"] = True  # worker 晚到时据此自清理
-        raise TimeoutError("portforward handshake timeout")
-    pf = _pf_box["pf"]
+    with _pf_lock:
+        pf, err = _pf_box["pf"], _pf_box["err"]
+        if pf is None and err is None:
+            # join 超时且 worker 未完成：锁内置位（与 worker 的"发布 pf"互斥，
+            # 消除四轮指出的交错竞态），并记录熔断
+            _pf_box["abandoned"] = True
+            _PF_HANDSHAKE_COOLDOWN[_pf_path] = time.monotonic()
+            err = TimeoutError("portforward handshake timeout")
+    if pf is None:
+        raise err
     try:
         sock = pf.socket(port)
         # 必须设超时：上游挂起时 recv 会永久阻塞，ThreadingHTTPServer 线程被占满后服务不可用
@@ -456,8 +475,10 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     count, total, has_more = 0, 0, False
     total_seen = False
     if not targets:
+        # 全部目标被 protected-skip 时也要带 failed（review #76 四轮：
+        # 调用方须能区分"没有数据"和"所有目标被跳过"）
         return {"count": 0, "envs": [], "has_more": False,
-                "limit": limit_int, "offset": offset_int}, []
+                "limit": limit_int, "offset": offset_int}, failed
 
     def _fetch(name: str, target: dict):
         status, body = _remote_history_request(target, "/api/v1/envs/history", query)

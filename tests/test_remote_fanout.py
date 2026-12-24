@@ -278,3 +278,32 @@ if __name__ == "__main__":
                 print(f"  FAIL {_name}: {e}")
     print("OK" if not failed else f"{failed} FAILED")
     raise SystemExit(1 if failed else 0)
+
+
+# ─── review #76 四轮回归 ───────────────────────────────────
+
+def test_fanout_all_protected_returns_failed_not_empty():
+    """四轮①：全部目标被 protected-skip 时，返回的 failed 不得为空——
+    调用方须能区分"没有数据"和"所有目标被跳过"。"""
+    _setup({"a": {}, "b": {}}, {})
+    query = dict(QUERY)
+    query["_protected_skip"] = ["a", "b"]
+    result, failed = _NS["_remote_fanout_history"](query)
+    assert result["count"] == 0 and result["envs"] == []
+    assert sorted(failed) == ["a:protected-skip", "b:protected-skip"]
+
+
+def test_pf_handshake_cooldown_fails_fast():
+    """四轮②：握手超时后同目标冷却期内直接 TimeoutError（fail-fast），
+    不再发起握手——限制永久挂起目标的看门线程泄漏速率。"""
+    import time as _t
+    _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+    _NS["_PF_HANDSHAKE_COOLDOWN"]["/kc/x"] = _t.monotonic()
+    try:
+        _NS["_remote_history_request"]({"kubeconfig": "/kc/x"}, "/p", {})
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("冷却期内应 fail-fast 抛 TimeoutError")
+    finally:
+        _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
