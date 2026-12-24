@@ -143,11 +143,65 @@ spec:
         # Vault 注入连 wlcb 的 kubeconfig（专用 SA arc-system/pod-history-wlcb-prtest），
         # 供 /api/v1/envs/history/<cluster> 远程代理经 pods/portforward 访问 resource-api
         vault.hashicorp.com/agent-inject: "true"
-        vault.hashicorp.com/agent-inject-perms-wlcb-prtest.yaml: "0400"
-        vault.hashicorp.com/agent-inject-secret-wlcb-prtest.yaml: internal/data/ascend/npu-exporter
-        vault.hashicorp.com/agent-inject-template-wlcb-prtest.yaml: |
+        vault.hashicorp.com/agent-inject-perms-remotehk001.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotehk001.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotehk001.yaml: |
           {{- with secret "internal/data/ascend/npu-exporter" -}}
-          {{ .Data.data.ascendwlcbPrtest }}
+          {{ .Data.data.remotehk001 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotegy001.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotegy001.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotegy001.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotegy001 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotegy004.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotegy004.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotegy004.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotegy004 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotegy005.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotegy005.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotegy005.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotegy005 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotecn12.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotecn12.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotecn12.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotecn12 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remoteaifw.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remoteaifw.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remoteaifw.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remoteaifw }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remoteverl.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remoteverl.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remoteverl.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remoteverl }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotesh001.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotesh001.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotesh001.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotesh001 }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remoteszlab.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remoteszlab.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remoteszlab.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remoteszlab }}
+          {{- end }}
+        vault.hashicorp.com/agent-inject-perms-remotewlcb001.yaml: "0400"
+        vault.hashicorp.com/agent-inject-secret-remotewlcb001.yaml: internal/data/ascend/npu-exporter
+        vault.hashicorp.com/agent-inject-template-remotewlcb001.yaml: |
+          {{- with secret "internal/data/ascend/npu-exporter" -}}
+          {{ .Data.data.remotewlcb001 }}
           {{- end }}
         vault.hashicorp.com/agent-pre-populate-only: "true"
         vault.hashicorp.com/agent-service-account-token-volume-name: token-vol
@@ -177,12 +231,10 @@ spec:
               value: "8080"
             - name: RETENTION_DAYS
               value: "30"
+            - name: REMOTE_HISTORY_TARGETS
+              value: '{"hk-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotehk001.yaml"},"gy-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy001.yaml"},"gy-004":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy004.yaml"},"gy-005":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy005.yaml"},"cn12-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotecn12.yaml"},"aiframework-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteaifw.yaml"},"verl-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteverl.yaml"},"sh-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotesh001.yaml"},"sz-lab":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteszlab.yaml"},"wlcb-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotewlcb001.yaml"}}'
             - name: DATABASE_URL
               value: "postgresql://pod_history@pod-history-postgres:5432/pod_history"
-            - name: WLCB_KUBECONFIG
-              value: "/vault/secrets/wlcb-prtest.yaml"
-            - name: WLCB_API_KEY_CALLER
-              value: "octopus-scheduler"
           resources:
             requests:
               cpu: "500m"
@@ -202,6 +254,16 @@ spec:
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 30
+        - name: vpn
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/openvpn-sidecar:1.0
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          volumeMounts:
+            - name: vpn-config
+              mountPath: /vpn
+            - name: tun-device
+              mountPath: /dev/net/tun
       volumes:
         - name: token-vol
           projected:
@@ -210,6 +272,12 @@ spec:
                   audience: api
                   expirationSeconds: 600
                   path: token
+        - name: vpn-config
+          secret:
+            secretName: szlab-vpn-config
+        - name: tun-device
+          hostPath:
+            path: /dev/net/tun
 
 ---
 # ── Collector: gy006 (本集群) ──────────────────────────────

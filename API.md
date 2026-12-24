@@ -78,6 +78,31 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 
 ---
 
+## 远程 history 聚合（fan-out）
+### 聚合查询所有远程集群（fan-out）
+
+```
+GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_prefix=...][&status=...][&match_mode=created|released|overlap][&limit=50][&offset=0]
+```
+
+- `start_time`/`end_time` 必填，透传各集群；`cluster` 可选（单查一个，须为配置的目标名）
+- 响应格式与 `/api/v1/envs/history/<cluster>`（单集群转发）**完全一致**，仅：
+  - 每条 `envs[]` 追加 `cluster` 字段标识来源
+  - 单集群失败跳过，失败列表经响应头 `X-Remote-Failed-Clusters: <集群>:<原因>, ...` 暴露，HTTP 仍 200
+- 聚合口径：`count`/`total` 为各集群之和；`has_more` 为任一集群为真；`limit`/`offset` 透传、
+  各集群自自分页——**跨集群统一翻页不可用**（每集群上限，非全局上限）
+- 单集群转发路由 `/api/v1/envs/history/<cluster>` 对全部 10 个目标可用
+
+```json
+{
+  "count": 82,
+  "total": 430,
+  "has_more": true,
+  "limit": "50", "offset": "0",
+  "envs": [ { "env_id": "...", "name": "env", "status": "released", ..., "cluster": "hk-001" } ]
+}
+```
+
 ## `GET /api/v1/envs/history`
 
 查询 Pod 历史记录，符合 resource-deploy-core 3.8.1 规范。

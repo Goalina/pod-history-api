@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ## [Unreleased]
 
 ### Added
+- 新增全集群远程 history 聚合接口 `GET /api/v1/envs/remote-history`：并发 fan-out 所有 `REMOTE_HISTORY_TARGETS`（10 个 resource-api 集群），响应格式与单集群转发完全一致（count/envs/has_more/limit/offset/total），仅每条 env 追加 `cluster` 字段区分来源；单集群失败跳过（响应头 `X-Remote-Failed-Clusters` 可见，不影响其余集群）；`cluster` 参数可单查一个。聚合口径：count/total 为各集群之和、has_more 为任一真，limit/offset 透传各集群自自分页（跨集群统一翻页为天然边界，文档已注明）。
+  - 目标集群（10）：hk-001 / gy-001 / gy-004 / gy-005 / cn12-001 / aiframework-hb3 / verl-hb3 / sh-001 / sz-lab / wlcb-001，统一专用身份 `arc-system/pod-history-remote`（pods list + portforward + 仅 api-keys Secret 读，即 PR #29 wlcb-prtest 模板的推广），kubeconfig 经 vault 注入（key `remote<集群>`），api_key 走抽屉机制按专属 caller `pod-history-reader` 选取（各集群唯一、`*` 全可见，实测 wlcb 43 条 > 旧 key 37 条）
+  - **sz-lab 经 api-server 的 OpenVPN sidecar 接入**（复用 `szlab-vpn-config`，同 sz-lab collector 模式；karc apiserver 为纯内网 10.0.254.194:6443）
+  - 退役 `WLCB_KUBECONFIG`/`WLCB_API_KEY_CALLER` 简写与 wlcb-prtest 旧身份（vault key `ascendwlcbPrtest` 由运维删除，集群侧身份由部署侧清理）；9 个集群公网端点沿用 readonly 体系的 `insecure-skip-tls-verify`（证书 SAN 不含公网 IP，与 k001/khb/kpy 等 既有 readonly kubeconfig 同一折中）
 - 新增 `source=atomgit-runner`（karc 平台侧 octopus runner pod，名字形如 `runnerset-<hash>`）：识别 annotation/label `octopus.io/runner-set-name`（无 `octopus.io/job-run-id`）的 pod，此前落 `unknown`、档位信息丢失；ext 带 `runner_set_name`（及同 annotation 家族的 `project_id` 等）。同时 `atomgit-action` 作业 pod 的 ext 新增 `runner_set_name` 字段（`octopus.io/runner-set-name` annotation，值如 `default-npu-1`，标识作业所属 runner-set 档位，fedsched 派单按它校验）。历史已落 `unknown` 的 runnerset pod 在下一轮对账/重启初始扫描时自动重分类
 - 新增 Pod spec 快照归档与查询（`pod_spec_snapshot` + `GET /api/v1/pod/spec`，issue #72）：
   - 复用 watcher 已有 Pod 对象，不新增采集通道；白名单同 Pod Event（`EVENT_POD_NAME_PATTERNS` 默认 `^\d+-pod$,^lease-env-`，`-workflow` 不命中，`SKIP_NS` 跳过）；仅成员集群采集（CP collector 无 Pod watcher）

@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
@@ -341,6 +342,70 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     if len(parts) >= 2 and parts[1].isdigit():
         status = int(parts[1])
     return status, body.decode(errors="replace")
+
+
+def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
+    """并发聚合所有 REMOTE_HISTORY_TARGETS 的 resource-api /envs/history。
+
+    响应格式与单集群转发完全一致（count/envs/has_more/limit/offset/total），
+    仅两条差异（设计评审确定）：
+    1. 每条 env 追加一个 cluster 字段——合并后区分来源（跨集群同名 env 常见）
+    2. 失败集群不进 body，只记入返回的 failed 列表（调用方放响应头），其余照常
+
+    聚合口径：count = 各集群本页 count 之和；total = 各集群 total 之和（上游
+    都缺失时省略该键）；has_more = 任一集群为 true。limit/offset 透传，各集群
+    自自分页（每集群上限，非全局上限）——跨集群统一翻页是"纯聚合"的天然边界。
+    """
+    targets = dict(REMOTE_HISTORY_TARGETS)
+    if cluster_filter:
+        if cluster_filter not in targets:
+            raise KeyError(cluster_filter)
+        targets = {cluster_filter: targets[cluster_filter]}
+
+    envs, failed, count, total, has_more = [], [], 0, 0, False
+    total_seen = False
+    if not targets:
+        return {"count": 0, "envs": [], "has_more": False, "limit": query.get("limit"),
+                "offset": query.get("offset")}, []
+
+    def _fetch(name: str, target: dict):
+        status, body = _remote_history_request(target, "/api/v1/envs/history", query)
+        if status != 200:
+            raise RuntimeError(f"upstream status {status}")
+        data = json.loads(body)  # 非 JSON 由异常路径统一接住
+        if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
+            raise RuntimeError("upstream 响应结构异常")
+        return data
+
+    workers = min(8, len(targets))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_fetch, n, t): n for n, t in targets.items()}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                data = fut.result(timeout=_REMOTE_SOCK_TIMEOUT + 15)
+            except Exception as e:
+                # 不把上游原始 body/地址回给调用方，仅服务端日志 + 响应头可见
+                log.error(f"[remote-fanout] {name} 失败（跳过）: {e}")
+                failed.append(f"{name}:{str(e)[:60]}")
+                continue
+            for env in data["envs"]:
+                if isinstance(env, dict):
+                    env["cluster"] = name
+            envs.extend(data["envs"])
+            count += data.get("count", len(data["envs"]))
+            if "total" in data and isinstance(data["total"], int):
+                total += data["total"]
+                total_seen = True
+            has_more = has_more or bool(data.get("has_more"))
+
+    # 各集群结果按集群名稳定排序，避免并发完成顺序导致翻页不稳定
+    envs.sort(key=lambda e: e.get("cluster", ""))
+    result = {"count": count, "envs": envs, "has_more": has_more,
+              "limit": query.get("limit"), "offset": query.get("offset")}
+    if total_seen:
+        result["total"] = total
+    return result, failed
 
 
 # ──────────────────────────────────────────────────────────
@@ -3584,6 +3649,58 @@ class Handler(BaseHTTPRequestHandler):
             )
         return self._ok(data, status)
 
+    def _remote_history_fanout(self, params):
+        """GET /api/v1/envs/remote-history：聚合所有远程集群的 history。
+
+        响应格式与单集群转发一致（仅 env 加 cluster 字段）；单集群失败跳过、
+        经响应头 X-Remote-Failed-Clusters 可见，不影响其余集群结果。
+        """
+        st_str = params.get("start_time", [None])[0]
+        et_str = params.get("end_time",   [None])[0]
+        if not st_str or not et_str:
+            return self._err("start_time 和 end_time 为必填参数，格式: 2026-06-10T00:00:00Z")
+
+        start_time = parse_iso(st_str)
+        end_time   = parse_iso(et_str)
+        if not start_time or not end_time:
+            return self._err("时间格式不合法，请使用 ISO 8601 格式")
+        if start_time > end_time:
+            return self._err("start_time 不能晚于 end_time")
+
+        match_mode = params.get("match_mode", ["created"])[0]
+        if match_mode not in ("created", "released", "overlap"):
+            return self._err("match_mode 取值: created / released / overlap")
+
+        query = {"start_time": st_str, "end_time": et_str, "match_mode": match_mode}
+        if params.get("name_prefix"):
+            query["name_prefix"] = params["name_prefix"][0]
+        if params.get("status"):
+            query["status"] = params["status"]
+        if params.get("limit"):
+            query["limit"] = params["limit"][0]
+        if params.get("offset"):
+            query["offset"] = params["offset"][0]
+
+        cluster = params.get("cluster", [None])[0]
+        try:
+            result, failed = _remote_fanout_history(query, cluster)
+        except KeyError:
+            return self._err(f"未配置远程集群: {cluster}", 404)
+        except Exception as e:
+            log.error(f"[remote-fanout] 聚合失败: {e}")
+            return self._ok(
+                {"error": f"fanout failed: {e}", "count": 0, "envs": []}, 502)
+
+        body = json.dumps(result, ensure_ascii=False, indent=2)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        if failed:
+            # body 格式保持与上游一致，失败信息只走响应头（设计评审确定）
+            self.send_header("X-Remote-Failed-Clusters", ", ".join(failed))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
     def _pod_events(self, params):
         """GET /api/v1/pod/events：Pod Event 归档查询。"""
         st_str = params.get("start_time", [None])[0]
@@ -3688,6 +3805,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/pod/spec":
             return self._pod_spec(params)
+
+        # 远程集群聚合查询：并发 fan-out 所有 REMOTE_HISTORY_TARGETS
+        if path == "/api/v1/envs/remote-history":
+            return self._remote_history_fanout(params)
 
         # 远程集群代理：/api/v1/envs/history/<cluster>
         # 只在配置了该集群时才接管，避免遮挡未来的本地子路由（如 /github）
