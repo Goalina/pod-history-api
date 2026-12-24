@@ -507,7 +507,7 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
         # 调用方须能区分"没有数据"和"所有目标被跳过"）；total=0 保持
         # 与成功响应的键集一致（Longwt123 P3①）
         return {"count": 0, "total": 0, "envs": [], "has_more": False,
-                "limit": limit_int, "offset": offset_int}, failed
+                "limit": limit_int, "offset": offset_int}, failed, 0
 
     def _fetch(name: str, target: dict):
         status, body = _remote_history_request(target, "/api/v1/envs/history", query)
@@ -596,7 +596,7 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     # 少算，被当成权威值误导调用方；缺失时省略键）
     if total_seen and total_reporters == ok_clusters and ok_clusters > 0:
         result["total"] = total
-    return result, failed
+    return result, failed, ok_clusters
 
 
 # ──────────────────────────────────────────────────────────
@@ -3907,7 +3907,7 @@ class Handler(BaseHTTPRequestHandler):
                     query.setdefault("_protected_skip", []).append(name)
 
         try:
-            result, failed = _remote_fanout_history(query, cluster)
+            result, failed, ok_clusters = _remote_fanout_history(query, cluster)
         except KeyError:
             return self._err(f"未配置远程集群: {cluster}", 404)
         except Exception as e:
@@ -3917,18 +3917,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(
                 {"error": "fanout failed", "count": 0, "envs": []}, 502)
 
-        # 全部目标失败（非纯 protected-skip）时 502（五轮①：只看状态码的
-        # 调用方须能把全量故障与"没数据"区分开；单集群路由此时也是 502）
-        if failed and result.get("count", 0) == 0 and not result.get("envs"):
-            _skip_only = all(f.endswith(":protected-skip") for f in failed)
-            if not _skip_only:
-                log.error(f"[remote-fanout] 全部目标失败: {failed}")
-                return self._ok(
-                    {"error": "all targets failed", "count": 0, "envs": []}, 502)
-
+        # 全部目标失败（零成功且非纯 protected-skip）时 502（五轮①+七轮新①：
+        # 判据是 ok_clusters==0 而非 count==0——其余集群"恰好空数据"是合法空
+        # 结果不算故障）。502 响应同样带失败头与 CORS（七轮新④）
+        status = 200
+        _skip_only = all(f.endswith(":protected-skip") for f in failed) if failed else True
+        if failed and ok_clusters == 0 and not _skip_only:
+            log.error(f"[remote-fanout] 全部目标失败: {failed}")
+            result = {"error": "all targets failed", "count": 0, "envs": []}
+            status = 502
 
         body = json.dumps(result, ensure_ascii=False, indent=2)
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         # CORS：跨域 fetch/XHR 默认读不到自定义头，必须显式 Expose

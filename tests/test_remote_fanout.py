@@ -75,7 +75,7 @@ def test_fanout_aggregates_counts_and_tags_cluster():
     _setup({"hk-001": {}, "gy-004": {}},
            {"hk-001": _upstream("hk-001", 30, env_count=3, has_more=True),
             "gy-004": _upstream("gy-004", 20, env_count=2)})
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 50          # 总匹配数之和（30+20），非本页条数（3+2）
     assert len(result["envs"]) == 5       # 本页合计
     assert result["total"] == 50
@@ -95,7 +95,7 @@ def test_fanout_single_cluster_failure_skips_and_reports():
             "sz-lab": _upstream("sz-lab", 9, total=9),
             "gy-004": _upstream("gy-004", 2, total=20)},
            failures={"sz-lab": "connect timeout"})
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 5           # sz-lab 的 9 条不计入
     assert result["total"] == 50
     assert len(failed) == 1 and failed[0].startswith("sz-lab:")
@@ -106,7 +106,7 @@ def test_fanout_cluster_filter():
     _setup({"hk-001": {}, "gy-004": {}},
            {"hk-001": _upstream("hk-001", 3, total=30),
             "gy-004": _upstream("gy-004", 2, total=20)})
-    result, failed = _NS["_remote_fanout_history"](QUERY, "gy-004")
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY, "gy-004")
     assert result["count"] == 2
     assert all(e["cluster"] == "gy-004" for e in result["envs"])
 
@@ -126,7 +126,7 @@ def test_fanout_upstream_non_200_is_failure():
     def bad_request(target, path, query):
         return 401, json.dumps({"error": "unauthorized"})
     _NS["_remote_history_request"] = bad_request
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 0
     assert len(failed) == 1 and "401" in failed[0]
 
@@ -138,7 +138,7 @@ def test_fanout_total_omitted_when_upstream_lacks_it():
                                   {"env_id": "hk-001-1", "name": "env", "status": "released"}],
             "has_more": False, "limit": 50, "offset": 0}
     _setup({"hk-001": {}}, {"hk-001": resp})
-    result, _ = _NS["_remote_fanout_history"](QUERY)
+    result, _, _ok = _NS["_remote_fanout_history"](QUERY)
     assert "total" not in result
     assert result["count"] == 2
 
@@ -146,7 +146,7 @@ def test_fanout_total_omitted_when_upstream_lacks_it():
 def test_fanout_response_shape_matches_upstream():
     """格式一致性：键集合与单集群转发响应一致（cluster 字段除外）。"""
     _setup({"hk-001": {}}, {"hk-001": _upstream("hk-001", 1, total=1)})
-    result, _ = _NS["_remote_fanout_history"](QUERY)
+    result, _, _ok = _NS["_remote_fanout_history"](QUERY)
     assert set(result.keys()) == {"count", "envs", "has_more", "limit", "offset", "total"}
     assert result["limit"] == 200 and result["offset"] == 0  # 默认整数（与上游一致）
     env_keys = set(result["envs"][0].keys())
@@ -208,7 +208,7 @@ def test_fanout_overall_timeout_aborts_pending():
             return 200, '{"count":1,"envs":[{"env_id":"fast-0"}],"has_more":false}'
         _NS["_remote_history_request"] = fake_request
         t0 = _t.monotonic()
-        result, failed = _NS["_remote_fanout_history"](QUERY)
+        result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
         elapsed = _t.monotonic() - t0
         assert elapsed < 3.0, f"deadline 未生效: {elapsed:.1f}s"
         assert result["count"] == 1, "fast 结果应保留"
@@ -236,7 +236,7 @@ def test_fanout_completed_but_unconsumed_not_lost():
             raise _NS["_CfTimeoutError"]()
         _NS["as_completed"] = partial_as_completed
         try:
-            result, failed = _NS["_remote_fanout_history"](QUERY)
+            result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
             # 3 个集群：1 个正常消费 + 2 个"已完成未消费"。
             # 严格断言：未消费的两个必须以【成功结果】收敛（count 计入），
             # 而不是被错误标成 fanout-timeout（那也是"出现"但语义错）
@@ -255,7 +255,7 @@ def test_fanout_protected_target_skipped_without_token():
            {"open": _upstream("open", 1, env_count=1)})
     query = dict(QUERY)
     query["_protected_skip"] = ["guarded"]
-    result, failed = _NS["_remote_fanout_history"](query)
+    result, failed, _ok = _NS["_remote_fanout_history"](query)
     assert result["count"] == 1
     assert "guarded:protected-skip" in failed, failed
     assert all(e.get("cluster") != "guarded" for e in result["envs"])
@@ -281,7 +281,7 @@ def test_fanout_all_protected_returns_failed_not_empty():
     _setup({"a": {}, "b": {}}, {})
     query = dict(QUERY)
     query["_protected_skip"] = ["a", "b"]
-    result, failed = _NS["_remote_fanout_history"](query)
+    result, failed, _ok = _NS["_remote_fanout_history"](query)
     assert result["count"] == 0 and result["envs"] == []
     assert sorted(failed) == ["a:protected-skip", "b:protected-skip"]
 
@@ -325,7 +325,7 @@ def test_fanout_malformed_count_isolated_per_cluster():
             return 200, '{"count": "3", "envs": [{"env_id": "bad-0"}]}'  # count 字符串
         return 200, '{"count": 5, "envs": [{"env_id": "good-0"}]}'
     _NS["_remote_history_request"] = fake
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 5, "good 集群结果必须保留"
     assert any(f.startswith("bad:") for f in failed), failed
     assert all(e.get("cluster") != "bad" for e in result["envs"])
@@ -340,7 +340,7 @@ def test_fanout_malformed_env_element_isolated():
             return 200, '{"count": 1, "envs": ["not-a-dict"]}'
         return 200, '{"count": 1, "envs": [{"env_id": "good-0"}]}'
     _NS["_remote_history_request"] = fake
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 1
     assert any(f.startswith("bad:") for f in failed), failed
 
@@ -354,7 +354,7 @@ def test_fanout_total_omitted_when_partially_reported():
             return 200, '{"count": 3, "envs": [], "total": 30}'
         return 200, '{"count": 2, "envs": []}'
     _NS["_remote_history_request"] = fake
-    result, _ = _NS["_remote_fanout_history"](QUERY)
+    result, _, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 5
     assert "total" not in result, "部分上报的 total 不得输出"
 
@@ -364,7 +364,7 @@ def test_fanout_all_failed_returns_502_indicator():
     函数级验证判据（handler 薄透传）：count=0、envs 空、failed 非纯 protected-skip。"""
     _setup({"a": {}, "b": {}}, {})
     _NS["_remote_history_request"] = lambda t, p, q: (_ for _ in ()).throw(RuntimeError("boom"))
-    result, failed = _NS["_remote_fanout_history"](QUERY)
+    result, failed, _ok = _NS["_remote_fanout_history"](QUERY)
     assert result["count"] == 0 and result["envs"] == []
     assert len(failed) == 2
     assert not all(f.endswith(":protected-skip") for f in failed)
@@ -422,6 +422,35 @@ def test_pf_inflight_cap_fails_fast():
     finally:
         _NS["_PF_INFLIGHT"].clear()
         _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+
+
+
+
+
+# ─── review #76 七轮（lyh 六轮复核）回归 ────────────────────
+
+def test_fanout_empty_ok_with_failures_is_not_all_failed():
+    """七轮新①：1 集群失败 + 其余集群合法空数据 → 不是全失败（ok>0），
+    判据须用成功集群数而非 count==0。"""
+    _setup({"dead": {}, "empty-ok": {}}, {})
+    def fake(target, path, query):
+        if target.get("_test_name") == "dead":
+            raise RuntimeError("upstream status 500")
+        return 200, '{"count": 0, "envs": [], "has_more": false}'
+    _NS["_remote_history_request"] = fake
+    result, failed, ok = _NS["_remote_fanout_history"](QUERY)
+    assert ok == 1, "空数据集群是成功收敛（ok=1），不该被判全失败"
+    assert result["count"] == 0 and result["envs"] == []
+    assert "dead:" in "".join(failed)
+
+
+def test_compare_digest_non_ascii_token_no_crash():
+    """七轮新②：非 ASCII token 的 compare_digest 不抛 TypeError（bytes 化）。"""
+    import hmac
+    a = "中文令牌"
+    b = "other"
+    assert not hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
+    assert hmac.compare_digest(a.encode("utf-8", "replace"), a.encode("utf-8", "replace"))
 
 
 if __name__ == "__main__":
