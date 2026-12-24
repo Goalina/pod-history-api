@@ -272,7 +272,7 @@ spec:
               memory: "64Mi"
             limits:
               cpu: "200m"
-              memory: "128Mi"
+              memory: "256Mi"   # 对齐 sz-lab collector 实测
           livenessProbe:
             exec:
               command: ["sh", "-c", "ls /sys/class/net/tun0"]

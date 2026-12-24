@@ -474,6 +474,8 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     envs, failed = [], [f"{n}:protected-skip" for n in _protected]
     count, total, has_more = 0, 0, False
     total_seen = False
+    ok_clusters = 0      # 成功收敛的集群数（全失败判 502 用）
+    total_reporters = 0  # 上报了 total 的成功集群数（部分上报则不输出 total，五轮④）
     if not targets:
         # 全部目标被 protected-skip 时也要带 failed（review #76 四轮：
         # 调用方须能区分"没有数据"和"所有目标被跳过"）
@@ -490,24 +492,48 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
         return data
 
     def _consume(name: str, fut):
-        """收敛一个已完成 future 的结果/异常（正常路径与超时路径共用）。"""
-        nonlocal envs, failed, count, total, has_more, total_seen
+        """收敛一个已完成 future 的结果/异常（正常路径与超时路径共用）。
+
+        整个解析/校验/累加都在约束内（review #76 五轮②）：单集群畸形响应
+        （count 非 int、envs 混入非 dict 等）只判该集群失败，不抛到外层
+        打挂整个聚合。
+        """
+        nonlocal envs, failed, count, total, has_more, total_seen, ok_clusters, total_reporters
         try:
             data = fut.result()
+            if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
+                raise ValueError("shape-invalid")
+            _count = data.get("count")
+            if not isinstance(_count, int):
+                # count 类型畸形视为该集群 shape-invalid 整体失败（五轮②：
+                # 与"尽量收敛"相比，失败可见性更重要——部分字段坏掉的响应
+                # 其它字段也不可信）
+                raise ValueError("shape-invalid")
+
+            if not all(isinstance(e, dict) for e in data["envs"]):
+                # 混入非 dict = shape-invalid 整体失败（与 count 畸形同规则，
+                # 五轮②：坏元素会打挂 envs.sort，部分坏掉的响应整体不可信）
+                raise ValueError("shape-invalid")
+            for env in data["envs"]:
+                env["cluster"] = name
+            envs.extend(data["envs"])
+            count += _count
+            if isinstance(data.get("total"), int):
+                total += data["total"]
+                total_seen = True
+                total_reporters += 1
+            has_more = has_more or bool(data.get("has_more"))
+            ok_clusters += 1
         except Exception as e:
             # 不把上游原始 body/地址回给调用方，仅服务端日志 + 响应头可见
             log.error(f"[remote-fanout] {name} 失败（跳过）: {e}")
             failed.append(f"{name}:{_fail_code(e)}")
-            return
-        for env in data["envs"]:
-            if isinstance(env, dict):
-                env["cluster"] = name
-        envs.extend(data["envs"])
-        count += data.get("count", len(data["envs"]))
-        if "total" in data and isinstance(data["total"], int):
-            total += data["total"]
-            total_seen = True
-        has_more = has_more or bool(data.get("has_more"))
+            # 超时类失败记入该目标的握手冷却（五轮③：熔断不再只覆盖握手超时，
+            # list/secret/整体超时同样进入冷却，限制 worker 线程的存活放大）
+            if isinstance(e, (TimeoutError, _CfTimeoutError)) or "timeout" in str(e).lower():
+                _kc = REMOTE_HISTORY_TARGETS.get(name, {}).get("kubeconfig") or ""
+                if _kc:
+                    _PF_HANDSHAKE_COOLDOWN[_kc] = time.monotonic()
 
     workers = min(8, len(targets))
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -539,7 +565,9 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     envs.sort(key=lambda e: e.get("cluster", ""))
     result = {"count": count, "envs": envs, "has_more": has_more,
               "limit": limit_int, "offset": offset_int}
-    if total_seen:
+    # 只有全部成功集群都上报了 total 才输出（五轮④：部分上报的求和会静默
+    # 少算，被当成权威值误导调用方；缺失时省略键）
+    if total_seen and total_reporters == ok_clusters and ok_clusters > 0:
         result["total"] = total
     return result, failed
 
@@ -3855,9 +3883,21 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError:
             return self._err(f"未配置远程集群: {cluster}", 404)
         except Exception as e:
+            # 固定文案：原始异常可能含内部地址/细节（与单集群路由的做法一致，
+            # review #76 五轮⑤），细节只进日志
             log.error(f"[remote-fanout] 聚合失败: {e}")
             return self._ok(
-                {"error": f"fanout failed: {e}", "count": 0, "envs": []}, 502)
+                {"error": "fanout failed", "count": 0, "envs": []}, 502)
+
+        # 全部目标失败（非纯 protected-skip）时 502（五轮①：只看状态码的
+        # 调用方须能把全量故障与"没数据"区分开；单集群路由此时也是 502）
+        if failed and result.get("count", 0) == 0 and not result.get("envs"):
+            _skip_only = all(f.endswith(":protected-skip") for f in failed)
+            if not _skip_only:
+                log.error(f"[remote-fanout] 全部目标失败: {failed}")
+                return self._ok(
+                    {"error": "all targets failed", "count": 0, "envs": []}, 502)
+
 
         body = json.dumps(result, ensure_ascii=False, indent=2)
         self.send_response(200)

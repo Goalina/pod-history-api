@@ -308,6 +308,77 @@ def test_pf_handshake_cooldown_fails_fast():
         _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
 
 
+
+
+
+# ─── review #76 五轮回归 ───────────────────────────────────
+
+def test_fanout_malformed_count_isolated_per_cluster():
+    """五轮②：单集群 count 非 int 只判该集群失败，不打挂整个聚合。"""
+    _setup({"good": {}, "bad": {}}, {})
+    import json as _j
+    def fake(target, path, query):
+        if target.get("_test_name") == "bad":
+            return 200, '{"count": "3", "envs": [{"env_id": "bad-0"}]}'  # count 字符串
+        return 200, '{"count": 5, "envs": [{"env_id": "good-0"}]}'
+    _NS["_remote_history_request"] = fake
+    result, failed = _NS["_remote_fanout_history"](QUERY)
+    assert result["count"] == 5, "good 集群结果必须保留"
+    assert any(f.startswith("bad:") for f in failed), failed
+    assert all(e.get("cluster") != "bad" for e in result["envs"])
+
+
+def test_fanout_malformed_env_element_isolated():
+    """五轮②：envs 混入非 dict 元素只判该集群失败（不触发 sort 的 AttributeError）。"""
+    _setup({"good": {}, "bad": {}}, {})
+    import json as _j
+    def fake(target, path, query):
+        if target.get("_test_name") == "bad":
+            return 200, '{"count": 1, "envs": ["not-a-dict"]}'
+        return 200, '{"count": 1, "envs": [{"env_id": "good-0"}]}'
+    _NS["_remote_history_request"] = fake
+    result, failed = _NS["_remote_fanout_history"](QUERY)
+    assert result["count"] == 1
+    assert any(f.startswith("bad:") for f in failed), failed
+
+
+def test_fanout_total_omitted_when_partially_reported():
+    """五轮④：部分成功集群上报 total 时省略键（部分求和会静默少算）。"""
+    _setup({"with_total": {}, "without_total": {}}, {})
+    import json as _j
+    def fake(target, path, query):
+        if target.get("_test_name") == "with_total":
+            return 200, '{"count": 3, "envs": [], "total": 30}'
+        return 200, '{"count": 2, "envs": []}'
+    _NS["_remote_history_request"] = fake
+    result, _ = _NS["_remote_fanout_history"](QUERY)
+    assert result["count"] == 5
+    assert "total" not in result, "部分上报的 total 不得输出"
+
+
+def test_fanout_all_failed_returns_502_indicator():
+    """五轮①：全部目标失败时 result 与 failed 的组合让 handler 判 502——
+    函数级验证判据（handler 薄透传）：count=0、envs 空、failed 非纯 protected-skip。"""
+    _setup({"a": {}, "b": {}}, {})
+    _NS["_remote_history_request"] = lambda t, p, q: (_ for _ in ()).throw(RuntimeError("boom"))
+    result, failed = _NS["_remote_fanout_history"](QUERY)
+    assert result["count"] == 0 and result["envs"] == []
+    assert len(failed) == 2
+    assert not all(f.endswith(":protected-skip") for f in failed)
+
+
+def test_timeout_failure_records_cooldown():
+    """五轮③：超时类失败（含 list/secret 超时）记入目标冷却。"""
+    import time as _t
+    _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+    _setup({"a": {"kubeconfig": "/kc/a"}}, {})
+    _NS["_remote_history_request"] = lambda t, p, q: (_ for _ in ()).throw(TimeoutError("list timeout"))
+    _NS["_remote_fanout_history"](QUERY)
+    kc = _NS["REMOTE_HISTORY_TARGETS"]["a"].get("kubeconfig") or ""
+    assert kc in _NS["_PF_HANDSHAKE_COOLDOWN"], "超时未进冷却"
+    _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+
+
 if __name__ == "__main__":
     failed = 0
     for _name, _fn in sorted(globals().items()):
