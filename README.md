@@ -306,6 +306,8 @@ curl "http://localhost:18080/api/v1/envs/history?start_time=2026-07-01T00:00:00Z
 | `REMOTE_HISTORY_TIMEOUT` | `30` | 远程代理隧道 socket 读写超时（秒） |
 | `REMOTE_FANOUT_TIMEOUT` | `75` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
 | `REMOTE_PF_HANDSHAKE_TIMEOUT` | `15` | portforward 隧道握手超时（秒）：WebSocket 握手不受 `_request_timeout` 控制，用看门线程兜底 |
+| `REMOTE_PF_COOLDOWN` | `60` | 握手/调用超时目标的熔断冷却（秒）：窗口内该目标 fail-fast |
+| `REMOTE_PF_MAX_INFLIGHT` | `5` | 每目标在途握手看门线程上限：超限 fail-fast（泄漏封顶） |
 
 ---
 

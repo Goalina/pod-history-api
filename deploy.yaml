@@ -140,8 +140,8 @@ spec:
   template:
     metadata:
       annotations:
-        # Vault 注入连 wlcb 的 kubeconfig（专用 SA arc-system/pod-history-wlcb-prtest），
-        # 供 /api/v1/envs/history/<cluster> 远程代理经 pods/portforward 访问 resource-api
+        # Vault 注入 10 个远程集群 kubeconfig（专用 SA arc-system/pod-history-remote，
+        # rbac/pod-history-remote.yaml 模板；api_key 抽屉按 caller=pod-history-reader 取）
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/agent-inject-perms-remotehk001.yaml: "0400"
         vault.hashicorp.com/agent-inject-secret-remotehk001.yaml: internal/data/ascend/npu-exporter
@@ -254,6 +254,10 @@ spec:
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 30
+        # ⚠️ 上线前运维必须确认 OpenVPN 服务端允许 duplicate-cn（同证书多客户端）：
+        # 本 sidecar 与 pod-history-collector-sz-lab 共享 szlab-vpn-config 证书，
+        # 若服务端不允许同 CN 多连接会互相踢下线（影响存量 collector 采集）。
+        # 未确认前不得 apply 本 Deployment。
         - name: vpn
           image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/openvpn-sidecar:1.0
           imagePullPolicy: IfNotPresent

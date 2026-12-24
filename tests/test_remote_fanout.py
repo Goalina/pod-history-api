@@ -237,9 +237,11 @@ def test_fanout_completed_but_unconsumed_not_lost():
         _NS["as_completed"] = partial_as_completed
         try:
             result, failed = _NS["_remote_fanout_history"](QUERY)
-            # 3 个集群：1 个正常消费 + 2 个"已完成未消费" → 全部要出现
-            total_seen = result["count"] + len(failed)
-            assert total_seen == 3, f"丢失集群: count={result['count']} failed={failed}"
+            # 3 个集群：1 个正常消费 + 2 个"已完成未消费"。
+            # 严格断言：未消费的两个必须以【成功结果】收敛（count 计入），
+            # 而不是被错误标成 fanout-timeout（那也是"出现"但语义错）
+            assert result["count"] == 3, f"已完成未消费的集群数据丢失: {result}"
+            assert not any("fanout-timeout" in f for f in failed), failed
         finally:
             _NS["as_completed"] = real_as_completed
     finally:
@@ -263,7 +265,8 @@ def test_header_safe_encodes_injection_and_keeps_visible():
     """三轮⑤修正：断言 percent 编码确实保留（%0D%0A 可见）而非恒真。"""
     h = _NS["_header_safe"]
     out = h("x\r\nSet-Cookie: pwned")
-    assert "%0D%0A" in out or "\r" not in out and "\n" not in out
+    # 严格断言：CR/LF 必须被 percent 编码为 %0D/%0A（可见证据），而非仅"不在输出里"
+    assert "%0D" in out and "%0A" in out, out
     assert "\r" not in out and "\n" not in out
 
 
@@ -377,6 +380,48 @@ def test_timeout_failure_records_cooldown():
     kc = _NS["REMOTE_HISTORY_TARGETS"]["a"].get("kubeconfig") or ""
     assert kc in _NS["_PF_HANDSHAKE_COOLDOWN"], "超时未进冷却"
     _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+
+
+
+
+
+# ─── review #76 六轮（Longwt123）回归 ──────────────────────
+
+def test_cooldown_empty_table_not_misfired():
+    """六轮 P1①：空冷却表 + 进程早期（monotonic < COOLDOWN）不得误判熔断。"""
+    import unittest.mock as _mock
+    _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+    class _FailCore:
+        def list_namespaced_pod(self, *a, **k):
+            raise RuntimeError("reached-k8s-call")  # 应走到这里（配置/调用层），而非 TimeoutError
+    _NS["_REMOTE_CLIENTS"]["/kc/early"] = _FailCore()
+    try:
+        with _mock.patch.object(_NS["time"], "monotonic", return_value=10):
+            try:
+                _NS["_remote_history_request_real"]({"kubeconfig": "/kc/early"}, "/p", {})
+            except RuntimeError as e:
+                assert "reached-k8s-call" in str(e), str(e)  # 没有被冷却拦截
+            except TimeoutError:
+                raise AssertionError("空表被误判为冷却中（哨兵 bug 回归）")
+    finally:
+        _NS["_REMOTE_CLIENTS"].pop("/kc/early", None)
+        _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+
+
+def test_pf_inflight_cap_fails_fast():
+    """六轮 P2①：在途握手超上限直接 fail-fast（泄漏封顶）。"""
+    _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+    _NS["_PF_INFLIGHT"].clear()
+    _NS["_PF_INFLIGHT"]["/kc/cap"] = _NS["_REMOTE_PF_MAX_INFLIGHT"]
+    try:
+        _NS["_remote_history_request_real"]({"kubeconfig": "/kc/cap"}, "/p", {})
+    except TimeoutError as e:
+        assert "backlog" in str(e)
+    else:
+        raise AssertionError("超限应 fail-fast")
+    finally:
+        _NS["_PF_INFLIGHT"].clear()
+        _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
 
 
 if __name__ == "__main__":

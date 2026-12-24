@@ -2,14 +2,14 @@
 
 ## 路由总览
 
-系统提供三类查询路由：两类 **Pod 历史**（`/envs/history`、`/envs/history/atomgit`，单条记录结构一致），一类 **集群卡数快照**（`/clusters/capacity`，记录结构不同，见文末章节）。
+系统提供四类查询路由：两类 **Pod 历史**（`/envs/history`、`/envs/history/atomgit`，单条记录结构一致）、**远程集群 resource-api 代理与聚合**（`/envs/history/<cluster>` 单集群、`/envs/remote-history` 全集群 fan-out）、一类 **集群卡数快照**（`/clusters/capacity`，记录结构不同，见文末章节）、**Pod Event 归档**（`/pod/events`）。
 
 | 路由 | 查询范围 | 分页 | 适用场景 |
 |---|---|---|---|
 | `GET /api/v1/envs/history` | **全部来源**的 Pod（`github-action` / `atomgit-action` / `buildkite` / `unknown`），可选 `?source=` 过滤单一来源 | ❌ 一次性全量返回 | 跨来源统计、NPU 占用汇总、兼容历史调用方 |
 | `GET /api/v1/envs/history/atomgit` | **仅 AtomGit CI**（`source=atomgit-action`）拉起的 Pod | ✅ `limit`/`offset` 分页 | 只关心 AtomGit CI 任务、数据量大需翻页 |
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
-| `GET /api/v1/envs/remote-history` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
+| `GET /api/v1/envs/remote-history` | **远程聚合（fan-out）**：并发查询所有远程集群 `resource-api`，env 追加 `cluster` 字段，单集群失败走 `X-Remote-Failed-Clusters` 头，全失败 502 | 每集群上限（默认 200，1~1000） | 一次查询跨全部 resource-api 集群 |
 | `GET /api/v1/clusters/capacity` | 各集群加速卡 **总/已用/可用**（含节点级明细） | ❌ | 集群卡数总览与趋势 |
 | `GET /api/v1/pod/events` | **Pod Event 归档**（白名单 Pod 的 OOMKilled / FailedScheduling 等） | ✅ `limit`/`offset` | 排障：为什么排队 / 被杀 / 起不来 |
 | `GET /api/v1/pod/spec` | **Pod spec 快照**（白名单 Pod 首次出现时的脱敏 JSON） | — | 排障：当时 Pod 配置长什么样 |

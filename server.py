@@ -197,6 +197,11 @@ _REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT",
 # 握手超时熔断冷却（秒）：该窗口内同一目标直接 fail-fast，限制看门线程泄漏速率
 _REMOTE_PF_COOLDOWN = int(os.environ.get("REMOTE_PF_COOLDOWN", "60"))
 _PF_HANDSHAKE_COOLDOWN: dict = {}
+# 每目标在途握手看门线程数上限（Longwt123 P2①：泄漏封顶——冷却生效前的
+# 并发窗口内每个请求各开一个线程，超限 fail-fast）
+_REMOTE_PF_MAX_INFLIGHT = int(os.environ.get("REMOTE_PF_MAX_INFLIGHT", "5"))
+_PF_INFLIGHT: dict = {}
+_PF_INFLIGHT_LOCK = threading.Lock()
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -297,13 +302,21 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
 
 def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, str]:
     """经 pods/portforward 隧道向目标 resource-api 发一个 GET，返回 (status, body)。"""
-    # 握手熔断（review #76 四轮）：上次握手超时的目标 60s 内直接 fail-fast，
+    # 握手熔断（review #76 四轮）：上次超时的目标 60s 内直接 fail-fast，
     # 不再发起任何 K8s 调用/握手——永久挂起的目标每请求泄漏一个看门线程
-    # （无法取消线程本身），熔断把泄漏速率限制为"每目标每分钟至多 1 个"
+    # （无法取消线程本身），熔断把泄漏速率限制为"每目标每分钟至多 1 个"。
+    # 哨兵必须是 None 而非 0（Longwt123 P1①：monotonic() < COOLDOWN 的进程
+    # 早期会把空表误判为冷却中）；空 kubeconfig 属配置错误，走 _remote_core_api
     _pf_path = target.get("kubeconfig") or ""
-    _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path, 0)
-    if time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
-        raise TimeoutError("portforward handshake cooldown")
+    if _pf_path:
+        _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path)
+        if _last_fail is not None and time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
+            raise TimeoutError("portforward handshake cooldown")
+        # in-flight 上限（Longwt123 P2①：冷却生效前的并发窗口内，每个请求都
+        # 会各开一个看门线程；超限直接 fail-fast，泄漏线程数封顶）
+        _n = _PF_INFLIGHT.get(_pf_path, 0)
+        if _n >= _REMOTE_PF_MAX_INFLIGHT:
+            raise TimeoutError("portforward handshake backlog")
 
     core = _remote_core_api(target)
     ns = target.get("namespace", "arc-system")
@@ -339,6 +352,8 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     # 不阻塞请求线程；ThreadingHTTPServer 的入站线程必须能返回）。
     _pf_box = {"pf": None, "err": None, "abandoned": False}
     _pf_lock = threading.Lock()
+    if _pf_path:
+        _PF_INFLIGHT[_pf_path] = _PF_INFLIGHT.get(_pf_path, 0) + 1
 
     def _pf_worker():
         try:
@@ -349,6 +364,9 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
         except Exception as e:
             with _pf_lock:
                 _pf_box["err"] = e
+            if _pf_path:
+                with _PF_INFLIGHT_LOCK:
+                    _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
             return
         with _pf_lock:
             if _pf_box["abandoned"]:
@@ -356,11 +374,18 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
                 pass
             else:
                 _pf_box["pf"] = pf
+                if _pf_path:
+                    with _PF_INFLIGHT_LOCK:
+                        _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
                 return
         try:
             pf.close()
         except Exception:
             pass
+        finally:
+            if _pf_path:
+                with _PF_INFLIGHT_LOCK:
+                    _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
 
     _pf_t = threading.Thread(target=_pf_worker, daemon=True)
     _pf_t.start()
@@ -479,8 +504,9 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     total_reporters = 0  # 上报了 total 的成功集群数（部分上报则不输出 total，五轮④）
     if not targets:
         # 全部目标被 protected-skip 时也要带 failed（review #76 四轮：
-        # 调用方须能区分"没有数据"和"所有目标被跳过"）
-        return {"count": 0, "envs": [], "has_more": False,
+        # 调用方须能区分"没有数据"和"所有目标被跳过"）；total=0 保持
+        # 与成功响应的键集一致（Longwt123 P3①）
+        return {"count": 0, "total": 0, "envs": [], "has_more": False,
                 "limit": limit_int, "offset": offset_int}, failed
 
     def _fetch(name: str, target: dict):
