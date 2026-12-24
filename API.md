@@ -95,7 +95,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 ```json
 {
-  "count": 82,
+  "count": 430,
   "total": 430,
   "has_more": true,
   "limit": 50, "offset": 0,

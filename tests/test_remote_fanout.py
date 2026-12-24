@@ -70,11 +70,13 @@ QUERY = {"start_time": "2026-12-24T00:00:00Z", "end_time": "2026-12-25T00:00:00Z
 
 
 def test_fanout_aggregates_counts_and_tags_cluster():
+    # 契约（review #76 二轮复核）：上游 count == total == 总匹配数
     _setup({"hk-001": {}, "gy-004": {}},
-           {"hk-001": _upstream("hk-001", 3, total=30, has_more=True),
-            "gy-004": _upstream("gy-004", 2, total=20)})
+           {"hk-001": _upstream("hk-001", 30, env_count=3, has_more=True),
+            "gy-004": _upstream("gy-004", 20, env_count=2)})
     result, failed = _NS["_remote_fanout_history"](QUERY)
-    assert result["count"] == 5
+    assert result["count"] == 50          # 总匹配数之和（30+20），非本页条数（3+2）
+    assert len(result["envs"]) == 5       # 本页合计
     assert result["total"] == 50
     assert result["has_more"] is True
     assert len(result["envs"]) == 5
@@ -150,18 +152,7 @@ def test_fanout_response_shape_matches_upstream():
     assert env_keys == {"env_id", "name", "status", "cluster"}
 
 
-if __name__ == "__main__":
-    failed = 0
-    for _name, _fn in sorted(globals().items()):
-        if _name.startswith("test_") and callable(_fn):
-            try:
-                _fn()
-                print(f"  PASS {_name}")
-            except AssertionError as e:
-                failed += 1
-                print(f"  FAIL {_name}: {e}")
-    print("OK" if not failed else f"{failed} FAILED")
-    raise SystemExit(1 if failed else 0)
+
 
 
 # ─── review #76 修复的回归测试 ─────────────────────────────
@@ -221,3 +212,17 @@ def test_fanout_overall_timeout_aborts_pending():
         assert any("fanout-timeout" in f for f in failed) or result["count"] >= 1
     finally:
         _NS["_REMOTE_FANOUT_TIMEOUT"] = 75
+
+
+if __name__ == "__main__":
+    failed = 0
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print(f"  PASS {_name}")
+            except AssertionError as e:
+                failed += 1
+                print(f"  FAIL {_name}: {e}")
+    print("OK" if not failed else f"{failed} FAILED")
+    raise SystemExit(1 if failed else 0)

@@ -19,7 +19,7 @@ import re
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _CfTimeoutError
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode, quote
@@ -192,6 +192,7 @@ _REMOTE_SOCK_TIMEOUT = int(os.environ.get("REMOTE_HISTORY_TIMEOUT", "30"))  # �
 # fan-out 整体 deadline：as_completed(timeout=...) 的总预算（含建隧道+请求+读响应）。
 # 底层 K8s 调用各有 _request_timeout，这里是兜底——单集群挂死不拖垮整个聚合请求
 _REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "75"))
+_REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT", "15"))
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -266,20 +267,25 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
         return cached[0]
 
     with _REMOTE_KEY_CACHE_LOCK:
-        # double-check：并发过期时只让一个线程回源读 Secret，避免惊群
+        # double-check：并发回源时后到者直接复用先到者的结果
         cached = _REMOTE_KEY_CACHE.get(cache_key)
         if cached and time.monotonic() - cached[1] < _REMOTE_KEY_TTL:
             return cached[0]
 
-        secret = core.read_namespaced_secret(secret_name, ns, _request_timeout=60)
-        raw = (secret.data or {}).get("keys.json", "")
-        keys = json.loads(base64.b64decode(raw).decode()) if raw else {}
-        key = _select_api_key(keys, caller)
-        if not key:
-            raise RuntimeError(f"Secret {ns}/{secret_name} 中未找到可用 api-key")
+    # Secret 读取（网络 IO）在锁外执行：持全局锁做 IO 会让 10 个目标的首次并发
+    # 读取串行化，慢/挂集群阻塞所有集群的 key 获取（review #76 二轮）。
+    # 代价是并发过期时可能重复读取（各读各的 Secret，幂等无害）。
+    secret = core.read_namespaced_secret(secret_name, ns, _request_timeout=60)
+    raw = (secret.data or {}).get("keys.json", "")
+    keys = json.loads(base64.b64decode(raw).decode()) if raw else {}
+    key = _select_api_key(keys, caller)
+    if not key:
+        raise RuntimeError(f"Secret {ns}/{secret_name} 中未找到可用 api-key")
 
+    # 写回仅锁一小段：后到者覆盖先到者（同一值）无副作用
+    with _REMOTE_KEY_CACHE_LOCK:
         _REMOTE_KEY_CACHE[cache_key] = (key, time.monotonic())
-        return key
+    return key
 
 
 def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, str]:
@@ -304,15 +310,37 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     pod = ready_pods[0].metadata.name
 
     key = _remote_api_key(core, target)
+    # _ 前缀是调用方内部传参（_limit_int 等），不得透传给上游
+    # （review #76 二轮：实测 _limit_int 会被 urlencode 发给目标集群）
     qs = urlencode(
-        {k: v for k, v in query.items() if v not in (None, "", [])}, doseq=True
+        {k: v for k, v in query.items()
+         if v not in (None, "", []) and not k.startswith("_")}, doseq=True
     )
     req_path = path + ("?" + qs if qs else "")
 
-    pf = portforward(
-        core.connect_get_namespaced_pod_portforward,
-        pod, ns, ports=str(port), _preload_content=False, _request_timeout=(5, 30),
-    )
+    # portforward 握手走 WebSocket，kubernetes==31.0.0 的 portforward_call 不会把
+    # _request_timeout 传给 create_websocket（review #76 二轮：参数无效，握手仍可能
+    # 永久挂起）。daemon 线程 + join 超时兜底：超时即放弃（泄漏一个 daemon 线程，
+    # 不阻塞请求线程；ThreadingHTTPServer 的入站线程必须能返回）。
+    _pf_box = {}
+
+    def _pf_worker():
+        try:
+            _pf_box["pf"] = portforward(
+                core.connect_get_namespaced_pod_portforward,
+                pod, ns, ports=str(port), _preload_content=False,
+            )
+        except Exception as e:
+            _pf_box["err"] = e
+
+    _pf_t = threading.Thread(target=_pf_worker, daemon=True)
+    _pf_t.start()
+    _pf_t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
+    if "pf" not in _pf_box:
+        if "err" in _pf_box:
+            raise _pf_box["err"]
+        raise RuntimeError("portforward handshake timeout")
+    pf = _pf_box["pf"]
     try:
         sock = pf.socket(port)
         # 必须设超时：上游挂起时 recv 会永久阻塞，ThreadingHTTPServer 线程被占满后服务不可用
@@ -350,12 +378,33 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     return status, body.decode(errors="replace")
 
 
-def _header_safe(value: str) -> str:
-    """响应头值 ASCII 安全化：中文异常消息直接 send_header 会触发 latin-1
-    UnicodeEncodeError（在 end_headers 之前抛出 → 连接关闭、无任何响应，
-    review #76 阻塞项）；CR/LF 还会造成头注入。percent-encode 保信息且安全。
+def _fail_code(e: BaseException) -> str:
+    """失败原因 → 短英文码（响应头用）。原始中文消息只进日志。
+
+    直接把异常消息 percent-encode 后放响应头会超长：10 个集群的常见中文异常
+    编码后每个 ~300 字符，截断到 180 只剩 2 个集群可见（review #76 二轮）。
+    短码（timeout / upstream-401 / RuntimeError…）短且 ASCII，10 集群全容纳。
     """
-    return quote(str(value), safe=": -._~()[]/,@")[:180]
+    if isinstance(e, TimeoutError):
+        return "timeout"
+    status = getattr(e, "status", None)
+    if status:
+        return f"upstream-{status}"
+    # _fetch 把非 200 包装成 RuntimeError("upstream status NNN")——解析出状态码
+    msg = str(e)
+    if "upstream status " in msg:
+        return msg.replace("upstream status ", "upstream-").strip()[:24]
+    name = type(e).__name__
+    return name if name.isascii() else "error"
+
+
+def _header_safe(value: str) -> str:
+    """响应头值 ASCII 安全化：中文直接 send_header 触发 latin-1
+    UnicodeEncodeError（end_headers 之前抛出 → 连接关闭无响应，review #76 阻塞项）；
+    CR/LF 造成头注入。percent-encode + 总长上限兜底。
+    """
+    out = quote(str(value), safe=": -._~()[]/,@")
+    return out[:600]
 
 
 def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
@@ -410,7 +459,7 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
             except Exception as e:
                 # 不把上游原始 body/地址回给调用方，仅服务端日志 + 响应头可见
                 log.error(f"[remote-fanout] {name} 失败（跳过）: {e}")
-                failed.append(f"{name}:{str(e)[:60]}")
+                failed.append(f"{name}:{_fail_code(e)}")
                 continue
             for env in data["envs"]:
                 if isinstance(env, dict):
@@ -421,8 +470,9 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
                 total += data["total"]
                 total_seen = True
             has_more = has_more or bool(data.get("has_more"))
-    except TimeoutError:
+    except (TimeoutError, _CfTimeoutError):
         # as_completed 的整体 deadline 到期：未完成的集群记超时，不等待 worker
+        # （Python <3.11 抛 concurrent.futures._base.TimeoutError，3.11+ 是 builtin 别名）
         for fut, name in futures.items():
             if not fut.done():
                 log.error(f"[remote-fanout] {name} 整体超时（放弃等待）")
@@ -3719,8 +3769,8 @@ class Handler(BaseHTTPRequestHandler):
                 offset_int = int(params["offset"][0])
         except ValueError:
             return self._err("limit / offset 必须为整数")
-        if limit_int < 1:
-            return self._err("limit 必须为正整数")
+        if limit_int < 1 or limit_int > 1000:
+            return self._err("limit 取值范围: 1 ~ 1000")
         if offset_int < 0:
             return self._err("offset 不能为负数")
         query["limit"] = str(limit_int)
