@@ -308,9 +308,8 @@ def test_pf_handshake_cooldown_fails_fast():
         _NS["_remote_history_request"]({"kubeconfig": "/kc/x"}, "/p", {})
     except TimeoutError:
         pass
-    finally:
-        _NS["_REMOTE_CLIENTS"].pop("/kc/x", None)
     else:
         raise AssertionError("冷却期内应 fail-fast 抛 TimeoutError")
     finally:
+        _NS["_REMOTE_CLIENTS"].pop("/kc/x", None)
         _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
