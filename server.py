@@ -3788,7 +3788,10 @@ class Handler(BaseHTTPRequestHandler):
         token = target.get("access_token", "")
         if token:
             provided = self.headers.get("X-Auth-Token") or params.get("token", [""])[0]
-            if not hmac.compare_digest(provided, token):
+            # bytes 化：str 版 compare_digest 仅接受 ASCII，非 ASCII token 会
+            # TypeError 崩连接（lyh 六轮新②）
+            if not hmac.compare_digest(provided.encode("utf-8", "replace"),
+                                        token.encode("utf-8", "replace")):
                 return self._err("invalid or missing token", 401)
 
         st_str = params.get("start_time", [None])[0]
@@ -3823,8 +3826,9 @@ class Handler(BaseHTTPRequestHandler):
             )
         except Exception as e:
             log.error(f"远程 history 请求失败 [{cluster}]: {e}")
+            # 固定文案：原始异常可能含内部地址（lyh 六轮新③），细节只进日志
             return self._ok(
-                {"error": f"upstream unavailable: {e}", "count": 0, "envs": []}, 502
+                {"error": "upstream unavailable", "count": 0, "envs": []}, 502
             )
 
         try:
@@ -3899,11 +3903,14 @@ class Handler(BaseHTTPRequestHandler):
         if cluster:
             target = REMOTE_HISTORY_TARGETS.get(cluster)
             if target and target.get("access_token") and not hmac.compare_digest(
-                    provided_token, target["access_token"]):
+                    provided_token.encode("utf-8", "replace"),
+                    target["access_token"].encode("utf-8", "replace")):
                 return self._err("invalid or missing token", 401)
         else:
             for name, target in REMOTE_HISTORY_TARGETS.items():
-                if target.get("access_token") and provided_token != target["access_token"]:
+                if target.get("access_token") and not hmac.compare_digest(
+                        provided_token.encode("utf-8", "replace"),
+                        target["access_token"].encode("utf-8", "replace")):
                     query.setdefault("_protected_skip", []).append(name)
 
         try:
