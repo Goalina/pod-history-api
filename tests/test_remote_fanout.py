@@ -31,6 +31,7 @@ def _load_server_ns():
 
 
 _NS = _load_server_ns()
+_NS["_remote_history_request_real"] = _NS["_remote_history_request"]
 
 
 def _upstream(name, count, total=None, has_more=False, env_count=None):
@@ -295,11 +296,13 @@ def test_fanout_all_protected_returns_failed_not_empty():
 
 def test_pf_handshake_cooldown_fails_fast():
     """四轮②：握手超时后同目标冷却期内直接 TimeoutError（fail-fast），
-    不再发起握手——限制永久挂起目标的看门线程泄漏速率。"""
+    不再发起任何 K8s 调用——限制永久挂起目标的看门线程泄漏速率。"""
     import time as _t
     _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
     _NS["_PF_HANDSHAKE_COOLDOWN"]["/kc/x"] = _t.monotonic()
-    # 注入客户端缓存，绕过 kubeconfig 文件加载（熔断检查在 list pods 之前）
+    # 保存并还原 _remote_history_request 本尊（前面测试可能 mock 了它）
+    real = _NS["_remote_history_request"]
+    _NS["_remote_history_request"] = _NS["_remote_history_request_real"]
     class _FakeCore:
         def list_namespaced_pod(self, *a, **k):
             raise AssertionError("冷却期内不应发起 K8s 调用")
@@ -311,5 +314,6 @@ def test_pf_handshake_cooldown_fails_fast():
     else:
         raise AssertionError("冷却期内应 fail-fast 抛 TimeoutError")
     finally:
+        _NS["_remote_history_request"] = real
         _NS["_REMOTE_CLIENTS"].pop("/kc/x", None)
         _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
