@@ -22,7 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, urlencode
+from urllib.parse import urlparse, parse_qs, urlencode, quote
 
 import psycopg2
 import psycopg2.extras
@@ -189,6 +189,9 @@ _REMOTE_KEY_CACHE: dict[tuple, tuple] = {}
 _REMOTE_KEY_TTL = 60  # 秒
 _REMOTE_KEY_CACHE_LOCK = threading.Lock()
 _REMOTE_SOCK_TIMEOUT = int(os.environ.get("REMOTE_HISTORY_TIMEOUT", "30"))  # 隧道读写超时(秒)
+# fan-out 整体 deadline：as_completed(timeout=...) 的总预算（含建隧道+请求+读响应）。
+# 底层 K8s 调用各有 _request_timeout，这里是兜底——单集群挂死不拖垮整个聚合请求
+_REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "75"))
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -254,7 +257,10 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
     secret_name = target.get("api_key_secret", "api-keys")
     ns = target.get("namespace", "arc-system")
     caller = target.get("api_key_caller", "external-history-reader")
-    cache_key = (ns, secret_name, caller)
+    # cache_key 必须含 kubeconfig 维度：多目标 fan-out 时各集群的 api-keys Secret
+    # 内容不同（各自的 pod-history-reader key），只按 (ns, secret, caller) 缓存会让
+    # 第一个完成读取的集群把 key "串用"给其余集群（review #76 阻塞项）
+    cache_key = (target.get("kubeconfig") or "", ns, secret_name, caller)
     cached = _REMOTE_KEY_CACHE.get(cache_key)
     if cached and time.monotonic() - cached[1] < _REMOTE_KEY_TTL:
         return cached[0]
@@ -265,7 +271,7 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
         if cached and time.monotonic() - cached[1] < _REMOTE_KEY_TTL:
             return cached[0]
 
-        secret = core.read_namespaced_secret(secret_name, ns)
+        secret = core.read_namespaced_secret(secret_name, ns, _request_timeout=60)
         raw = (secret.data or {}).get("keys.json", "")
         keys = json.loads(base64.b64decode(raw).decode()) if raw else {}
         key = _select_api_key(keys, caller)
@@ -283,7 +289,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     label = target.get("label_selector", "app=resource-api")
     port = int(target.get("port", 8080))
 
-    pods = core.list_namespaced_pod(ns, label_selector=label)
+    pods = core.list_namespaced_pod(ns, label_selector=label, _request_timeout=60)
     ready_pods = []
     for p in pods.items:
         st = p.status
@@ -305,7 +311,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
 
     pf = portforward(
         core.connect_get_namespaced_pod_portforward,
-        pod, ns, ports=str(port), _preload_content=False,
+        pod, ns, ports=str(port), _preload_content=False, _request_timeout=(5, 30),
     )
     try:
         sock = pf.socket(port)
@@ -344,6 +350,14 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     return status, body.decode(errors="replace")
 
 
+def _header_safe(value: str) -> str:
+    """响应头值 ASCII 安全化：中文异常消息直接 send_header 会触发 latin-1
+    UnicodeEncodeError（在 end_headers 之前抛出 → 连接关闭、无任何响应，
+    review #76 阻塞项）；CR/LF 还会造成头注入。percent-encode 保信息且安全。
+    """
+    return quote(str(value), safe=": -._~()[]/,@")[:180]
+
+
 def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     """并发聚合所有 REMOTE_HISTORY_TARGETS 的 resource-api /envs/history。
 
@@ -352,9 +366,15 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     1. 每条 env 追加一个 cluster 字段——合并后区分来源（跨集群同名 env 常见）
     2. 失败集群不进 body，只记入返回的 failed 列表（调用方放响应头），其余照常
 
-    聚合口径：count = 各集群本页 count 之和；total = 各集群 total 之和（上游
-    都缺失时省略该键）；has_more = 任一集群为 true。limit/offset 透传，各集群
-    自自分页（每集群上限，非全局上限）——跨集群统一翻页是"纯聚合"的天然边界。
+    聚合口径（review #76 契约复核）：上游实测 count == total（**总匹配数**，
+    非本页条数）——聚合 count/total 均为各集群总匹配数之和，与单集群语义一致；
+    has_more = 任一集群为 true；limit/offset 按上游规则归一（默认 200/0，
+    整数类型）。各集群自自分页（每集群上限，非全局上限）——跨集群统一翻页
+    是"纯聚合"的天然边界。
+
+    超时：整体 deadline（_REMOTE_FANOUT_TIMEOUT），到期未完成的集群记
+    fanout-timeout 并放弃等待（executor shutdown(wait=False)）；底层 K8s
+    调用各自带 _request_timeout（与 #65 同风格），单集群挂死不会拖垮整个请求。
     """
     targets = dict(REMOTE_HISTORY_TARGETS)
     if cluster_filter:
@@ -362,11 +382,13 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
             raise KeyError(cluster_filter)
         targets = {cluster_filter: targets[cluster_filter]}
 
+    limit_int = query.get("_limit_int", 200)
+    offset_int = query.get("_offset_int", 0)
     envs, failed, count, total, has_more = [], [], 0, 0, False
     total_seen = False
     if not targets:
-        return {"count": 0, "envs": [], "has_more": False, "limit": query.get("limit"),
-                "offset": query.get("offset")}, []
+        return {"count": 0, "envs": [], "has_more": False,
+                "limit": limit_int, "offset": offset_int}, []
 
     def _fetch(name: str, target: dict):
         status, body = _remote_history_request(target, "/api/v1/envs/history", query)
@@ -374,16 +396,17 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
             raise RuntimeError(f"upstream status {status}")
         data = json.loads(body)  # 非 JSON 由异常路径统一接住
         if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
-            raise RuntimeError("upstream 响应结构异常")
+            raise RuntimeError("upstream response shape invalid")
         return data
 
     workers = min(8, len(targets))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_fetch, n, t): n for n, t in targets.items()}
-        for fut in as_completed(futures):
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {pool.submit(_fetch, n, t): n for n, t in targets.items()}
+    try:
+        for fut in as_completed(futures, timeout=_REMOTE_FANOUT_TIMEOUT):
             name = futures[fut]
             try:
-                data = fut.result(timeout=_REMOTE_SOCK_TIMEOUT + 15)
+                data = fut.result()
             except Exception as e:
                 # 不把上游原始 body/地址回给调用方，仅服务端日志 + 响应头可见
                 log.error(f"[remote-fanout] {name} 失败（跳过）: {e}")
@@ -398,11 +421,19 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
                 total += data["total"]
                 total_seen = True
             has_more = has_more or bool(data.get("has_more"))
+    except TimeoutError:
+        # as_completed 的整体 deadline 到期：未完成的集群记超时，不等待 worker
+        for fut, name in futures.items():
+            if not fut.done():
+                log.error(f"[remote-fanout] {name} 整体超时（放弃等待）")
+                failed.append(f"{name}:fanout-timeout")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # 各集群结果按集群名稳定排序，避免并发完成顺序导致翻页不稳定
     envs.sort(key=lambda e: e.get("cluster", ""))
     result = {"count": count, "envs": envs, "has_more": has_more,
-              "limit": query.get("limit"), "offset": query.get("offset")}
+              "limit": limit_int, "offset": offset_int}
     if total_seen:
         result["total"] = total
     return result, failed
@@ -3676,10 +3707,26 @@ class Handler(BaseHTTPRequestHandler):
             query["name_prefix"] = params["name_prefix"][0]
         if params.get("status"):
             query["status"] = params["status"]
-        if params.get("limit"):
-            query["limit"] = params["limit"][0]
-        if params.get("offset"):
-            query["offset"] = params["offset"][0]
+
+        # limit/offset 入口校验（与 /atomgit、/pod/events 一致）：非法值若透传，
+        # 上游 422 会被当成"全部集群故障"跳过，客户端参数错误被伪装成集群故障
+        # （review #76 边界行为）。归一为整数回显（与单集群上游响应类型一致）。
+        limit_int, offset_int = 200, 0
+        try:
+            if params.get("limit"):
+                limit_int = int(params["limit"][0])
+            if params.get("offset"):
+                offset_int = int(params["offset"][0])
+        except ValueError:
+            return self._err("limit / offset 必须为整数")
+        if limit_int < 1:
+            return self._err("limit 必须为正整数")
+        if offset_int < 0:
+            return self._err("offset 不能为负数")
+        query["limit"] = str(limit_int)
+        query["offset"] = str(offset_int)
+        query["_limit_int"] = limit_int
+        query["_offset_int"] = offset_int
 
         cluster = params.get("cluster", [None])[0]
         try:
@@ -3696,8 +3743,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         if failed:
-            # body 格式保持与上游一致，失败信息只走响应头（设计评审确定）
-            self.send_header("X-Remote-Failed-Clusters", ", ".join(failed))
+            # header 值 ASCII 安全化：中文异常消息 latin-1 编码失败会把响应打崩
+            # （review #76 阻塞项）；percent-encode 保信息且防 CR/LF 注入
+            self.send_header("X-Remote-Failed-Clusters",
+                             _header_safe(", ".join(failed)))
         self.end_headers()
         self.wfile.write(body.encode())
 

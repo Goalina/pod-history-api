@@ -89,7 +89,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - 响应格式与 `/api/v1/envs/history/<cluster>`（单集群转发）**完全一致**，仅：
   - 每条 `envs[]` 追加 `cluster` 字段标识来源
   - 单集群失败跳过，失败列表经响应头 `X-Remote-Failed-Clusters: <集群>:<原因>, ...` 暴露，HTTP 仍 200
-- 聚合口径：`count`/`total` 为各集群之和；`has_more` 为任一集群为真；`limit`/`offset` 透传、
+- 聚合口径：`count`/`total` 为各集群**总匹配数**之和（上游 count 即总匹配数，非本页条数）；`has_more` 为任一集群为真；`limit`/`offset` 透传、
   各集群自自分页——**跨集群统一翻页不可用**（每集群上限，非全局上限）
 - 单集群转发路由 `/api/v1/envs/history/<cluster>` 对全部 10 个目标可用
 
@@ -98,7 +98,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
   "count": 82,
   "total": 430,
   "has_more": true,
-  "limit": "50", "offset": "0",
+  "limit": 50, "offset": 0,
   "envs": [ { "env_id": "...", "name": "env", "status": "released", ..., "cluster": "hk-001" } ]
 }
 ```
@@ -624,7 +624,7 @@ curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history/wlcb?start_tim
 | `502` | 无法连接目标集群（kubeconfig 缺失、找不到 Running 的 resource-api pod、隧道失败等） |
 | 其他 | 上游非 200 时原样透传其状态码 |
 
-**实现说明**：api 模式的 Pod 与目标集群之间通常只有 apiserver 可达，而 apiserver 的 service-proxy 会消耗 `Authorization` 头而无法透传应用层 api-key，故采用 `pods/portforward` 建原始 TCP 隧道后在隧道内自行构造带 `Authorization` 的 HTTP 请求。目标集群需为所持 kubeconfig 对应的 ServiceAccount 授予 `pods/portforward: create`（见 `rbac/wlcb-history-proxy.yaml`）。
+**实现说明**：api 模式的 Pod 与目标集群之间通常只有 apiserver 可达，而 apiserver 的 service-proxy 会消耗 `Authorization` 头而无法透传应用层 api-key，故采用 `pods/portforward` 建原始 TCP 隧道后在隧道内自行构造带 `Authorization` 的 HTTP 请求。目标集群需为所持 kubeconfig 对应的 ServiceAccount 授予 `pods/portforward: create`（见 `rbac/pod-history-remote.yaml`）。
 
 ---
 

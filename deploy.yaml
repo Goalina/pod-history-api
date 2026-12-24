@@ -232,7 +232,7 @@ spec:
             - name: RETENTION_DAYS
               value: "30"
             - name: REMOTE_HISTORY_TARGETS
-              value: '{"hk-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotehk001.yaml"},"gy-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy001.yaml"},"gy-004":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy004.yaml"},"gy-005":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy005.yaml"},"cn12-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotecn12.yaml"},"aiframework-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteaifw.yaml"},"verl-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteverl.yaml"},"sh-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotesh001.yaml"},"sz-lab":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteszlab.yaml"},"wlcb-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotewlcb001.yaml"}}'
+              value: '{"hk-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotehk001.yaml"},"gy-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy001.yaml"},"gy-004":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy004.yaml"},"gy-005":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy005.yaml"},"cn12-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotecn12.yaml"},"aiframework-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteaifw.yaml"},"verl-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteverl.yaml"},"sh-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotesh001.yaml"},"sz-lab":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteszlab.yaml"},"wlcb":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotewlcb001.yaml"}}'
             - name: DATABASE_URL
               value: "postgresql://pod_history@pod-history-postgres:5432/pod_history"
           resources:
@@ -256,14 +256,29 @@ spec:
             periodSeconds: 30
         - name: vpn
           image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/openvpn-sidecar:1.0
+          imagePullPolicy: IfNotPresent
           securityContext:
             capabilities:
               add: ["NET_ADMIN"]
           volumeMounts:
             - name: vpn-config
               mountPath: /vpn
+              readOnly: true
             - name: tun-device
               mountPath: /dev/net/tun
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "ls /sys/class/net/tun0"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
       volumes:
         - name: token-vol
           projected:
@@ -278,6 +293,7 @@ spec:
         - name: tun-device
           hostPath:
             path: /dev/net/tun
+            type: CharDevice
 
 ---
 # ── Collector: gy006 (本集群) ──────────────────────────────
