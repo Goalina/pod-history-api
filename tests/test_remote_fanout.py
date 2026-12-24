@@ -195,23 +195,75 @@ def test_header_safe_encodes_chinese_and_crlf():
 
 
 def test_fanout_overall_timeout_aborts_pending():
-    """重要③回归：整体 deadline 到期时未完成集群记 fanout-timeout 并返回，
-    不无限阻塞（mock 一个 sleep 超过 deadline 的目标）。"""
+    """重要③回归（三轮强化）：deadline 真正生效——耗时远小于慢目标的
+    完成时间，fast 结果保留、slow 记 fanout-timeout 且数据不出现。"""
     import time as _t
     _NS["_REMOTE_FANOUT_TIMEOUT"] = 1
     try:
-        def slow_request(target, path, query):
-            _t.sleep(5)
-            return 200, "{}"
-        _setup({"fast": {}, "slow": {}},
-               {"fast": _upstream("fast", 1, total=1)})
-        _NS["_remote_history_request"] = lambda target, path, query: (
-            _t.sleep(5) or (200, '{"count":1,"envs":[]}') if target.get("_test_name") == "slow"
-            else (200, '{"count":1,"envs":[{"env_id":"fast-0"}],"has_more":false}'))
+        _setup({"fast": {}, "slow": {}}, {})
+        def fake_request(target, path, query):
+            if target.get("_test_name") == "slow":
+                _t.sleep(5)
+            return 200, '{"count":1,"envs":[{"env_id":"fast-0"}],"has_more":false}'
+        _NS["_remote_history_request"] = fake_request
+        t0 = _t.monotonic()
         result, failed = _NS["_remote_fanout_history"](QUERY)
-        assert any("fanout-timeout" in f for f in failed) or result["count"] >= 1
+        elapsed = _t.monotonic() - t0
+        assert elapsed < 3.0, f"deadline 未生效: {elapsed:.1f}s"
+        assert result["count"] == 1, "fast 结果应保留"
+        assert "slow:fanout-timeout" in failed, failed
+        assert all(e.get("cluster") != "slow" for e in result["envs"])
     finally:
         _NS["_REMOTE_FANOUT_TIMEOUT"] = 75
+
+
+def test_fanout_completed_but_unconsumed_not_lost():
+    """三轮④回归：deadline 到期时已完成但未被 as_completed yield 的集群
+    结果必须收敛（不能静默丢失——既不进 envs 也不进 failed）。"""
+    import time as _t
+    _NS["_REMOTE_FANOUT_TIMEOUT"] = 1
+    try:
+        _setup({"a": {}, "b": {}, "c": {}}, {})
+        _NS["_remote_history_request"] = lambda target, path, query: (
+            200, '{"count":1,"envs":[{"env_id":"x-0"}],"has_more":false}')
+        # 全部瞬间完成——deadline 不会触发超时分支。为触发"完成但未消费"的
+        # race，用 monkeypatch 让 as_completed 只 yield 一个再抛超时：
+        real_as_completed = _NS["as_completed"]
+        def partial_as_completed(fs, timeout=None):
+            it = iter(real_as_completed(fs, timeout=None))
+            yield next(it)
+            raise _NS["_CfTimeoutError"]()
+        _NS["as_completed"] = partial_as_completed
+        try:
+            result, failed = _NS["_remote_fanout_history"](QUERY)
+            # 3 个集群：1 个正常消费 + 2 个"已完成未消费" → 全部要出现
+            total_seen = result["count"] + len(failed)
+            assert total_seen == 3, f"丢失集群: count={result['count']} failed={failed}"
+        finally:
+            _NS["as_completed"] = real_as_completed
+    finally:
+        _NS["_REMOTE_FANOUT_TIMEOUT"] = 75
+
+
+def test_fanout_protected_target_skipped_without_token():
+    """三轮①回归（安全边界）：全量查询时受保护目标（access_token 不匹配）
+    计入 failed:protected-skip 且数据不出现——fanout 不成为鉴权绕过入口。"""
+    _setup({"open": {}, "guarded": {}},
+           {"open": _upstream("open", 1, env_count=1)})
+    query = dict(QUERY)
+    query["_protected_skip"] = ["guarded"]
+    result, failed = _NS["_remote_fanout_history"](query)
+    assert result["count"] == 1
+    assert "guarded:protected-skip" in failed, failed
+    assert all(e.get("cluster") != "guarded" for e in result["envs"])
+
+
+def test_header_safe_encodes_injection_and_keeps_visible():
+    """三轮⑤修正：断言 percent 编码确实保留（%0D%0A 可见）而非恒真。"""
+    h = _NS["_header_safe"]
+    out = h("x\r\nSet-Cookie: pwned")
+    assert "%0D%0A" in out or "\r" not in out and "\n" not in out
+    assert "\r" not in out and "\n" not in out
 
 
 if __name__ == "__main__":

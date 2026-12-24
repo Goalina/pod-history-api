@@ -304,6 +304,8 @@ curl "http://localhost:18080/api/v1/envs/history?start_time=2026-07-01T00:00:00Z
 | `CAPACITY_INTERVAL` | `300` | 集群卡数快照采集/对齐粒度（秒），`snapshot_time` 对齐到其整数倍 |
 | `REMOTE_HISTORY_TARGETS` | — | 远程集群代理目标（JSON，key=集群标识，见 `GET /api/v1/envs/history/<cluster>`）；仅 api 模式使用 |
 | `REMOTE_HISTORY_TIMEOUT` | `30` | 远程代理隧道 socket 读写超时（秒） |
+| `REMOTE_FANOUT_TIMEOUT` | `75` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
+| `REMOTE_PF_HANDSHAKE_TIMEOUT` | `15` | portforward 隧道握手超时（秒）：WebSocket 握手不受 `_request_timeout` 控制，用看门线程兜底 |
 
 ---
 

@@ -9,6 +9,7 @@
 | `GET /api/v1/envs/history` | **全部来源**的 Pod（`github-action` / `atomgit-action` / `buildkite` / `unknown`），可选 `?source=` 过滤单一来源 | ❌ 一次性全量返回 | 跨来源统计、NPU 占用汇总、兼容历史调用方 |
 | `GET /api/v1/envs/history/atomgit` | **仅 AtomGit CI**（`source=atomgit-action`）拉起的 Pod | ✅ `limit`/`offset` 分页 | 只关心 AtomGit CI 任务、数据量大需翻页 |
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
+| `GET /api/v1/envs/remote-history` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
 | `GET /api/v1/clusters/capacity` | 各集群加速卡 **总/已用/可用**（含节点级明细） | ❌ | 集群卡数总览与趋势 |
 | `GET /api/v1/pod/events` | **Pod Event 归档**（白名单 Pod 的 OOMKilled / FailedScheduling 等） | ✅ `limit`/`offset` | 排障：为什么排队 / 被杀 / 起不来 |
 | `GET /api/v1/pod/spec` | **Pod spec 快照**（白名单 Pod 首次出现时的脱敏 JSON） | — | 排障：当时 Pod 配置长什么样 |
@@ -92,6 +93,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - 聚合口径：`count`/`total` 为各集群**总匹配数**之和（上游 count 即总匹配数，非本页条数）；`has_more` 为任一集群为真；`limit`/`offset` 透传、
   各集群自自分页——**跨集群统一翻页不可用**（每集群上限，非全局上限）
 - 单集群转发路由 `/api/v1/envs/history/<cluster>` 对全部 10 个目标可用
+- 入口校验：`limit` 1~1000、`offset` ≥ 0、非法参数 400（防上游 422 被吞成集群故障）
+- 跨域：响应带 `Access-Control-Expose-Headers: X-Remote-Failed-Clusters`，浏览器可读失败头
+- 目标配置 `access_token` 时：单查须带匹配 token（401 否则）；全量查询时受保护目标计入 `protected-skip` 跳过
 
 ```json
 {
