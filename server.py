@@ -11,6 +11,7 @@ Pod 历史记录服务 — GET /api/v1/envs/history
 """
 
 import base64
+import hmac
 import copy
 import json
 import logging
@@ -3761,7 +3762,7 @@ class Handler(BaseHTTPRequestHandler):
         token = target.get("access_token", "")
         if token:
             provided = self.headers.get("X-Auth-Token") or params.get("token", [""])[0]
-            if provided != token:
+            if not hmac.compare_digest(provided, token):
                 return self._err("invalid or missing token", 401)
 
         st_str = params.get("start_time", [None])[0]
@@ -3871,7 +3872,8 @@ class Handler(BaseHTTPRequestHandler):
         provided_token = self.headers.get("X-Auth-Token") or params.get("token", [""])[0]
         if cluster:
             target = REMOTE_HISTORY_TARGETS.get(cluster)
-            if target and target.get("access_token") and provided_token != target["access_token"]:
+            if target and target.get("access_token") and not hmac.compare_digest(
+                    provided_token, target["access_token"]):
                 return self._err("invalid or missing token", 401)
         else:
             for name, target in REMOTE_HISTORY_TARGETS.items():
