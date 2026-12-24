@@ -267,18 +267,7 @@ def test_header_safe_encodes_injection_and_keeps_visible():
     assert "\r" not in out and "\n" not in out
 
 
-if __name__ == "__main__":
-    failed = 0
-    for _name, _fn in sorted(globals().items()):
-        if _name.startswith("test_") and callable(_fn):
-            try:
-                _fn()
-                print(f"  PASS {_name}")
-            except AssertionError as e:
-                failed += 1
-                print(f"  FAIL {_name}: {e}")
-    print("OK" if not failed else f"{failed} FAILED")
-    raise SystemExit(1 if failed else 0)
+
 
 
 # ─── review #76 四轮回归 ───────────────────────────────────
@@ -317,3 +306,17 @@ def test_pf_handshake_cooldown_fails_fast():
         _NS["_remote_history_request"] = real
         _NS["_REMOTE_CLIENTS"].pop("/kc/x", None)
         _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
+
+
+if __name__ == "__main__":
+    failed = 0
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print(f"  PASS {_name}")
+            except AssertionError as e:
+                failed += 1
+                print(f"  FAIL {_name}: {e}")
+    print("OK" if not failed else f"{failed} FAILED")
+    raise SystemExit(1 if failed else 0)
