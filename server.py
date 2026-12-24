@@ -296,6 +296,14 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
 
 def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, str]:
     """经 pods/portforward 隧道向目标 resource-api 发一个 GET，返回 (status, body)。"""
+    # 握手熔断（review #76 四轮）：上次握手超时的目标 60s 内直接 fail-fast，
+    # 不再发起任何 K8s 调用/握手——永久挂起的目标每请求泄漏一个看门线程
+    # （无法取消线程本身），熔断把泄漏速率限制为"每目标每分钟至多 1 个"
+    _pf_path = target.get("kubeconfig") or ""
+    _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path, 0)
+    if time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
+        raise TimeoutError("portforward handshake cooldown")
+
     core = _remote_core_api(target)
     ns = target.get("namespace", "arc-system")
     label = target.get("label_selector", "app=resource-api")
@@ -328,14 +336,6 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     # _request_timeout 传给 create_websocket（review #76 二轮：参数无效，握手仍可能
     # 永久挂起）。daemon 线程 + join 超时兜底：超时即放弃（泄漏一个 daemon 线程，
     # 不阻塞请求线程；ThreadingHTTPServer 的入站线程必须能返回）。
-    # 握手熔断：上次握手超时的目标 60s 内直接 fail-fast，不再发起握手——
-    # 永久挂起的目标每请求泄漏一个看门线程（无法取消线程本身），熔断把
-    # 泄漏速率限制为"每目标每分钟至多 1 个"（review #76 四轮）
-    _pf_path = target.get("kubeconfig") or ""
-    _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path, 0)
-    if time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
-        raise TimeoutError("portforward handshake cooldown")
-
     _pf_box = {"pf": None, "err": None, "abandoned": False}
     _pf_lock = threading.Lock()
 
