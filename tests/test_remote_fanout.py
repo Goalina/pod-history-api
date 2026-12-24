@@ -299,10 +299,17 @@ def test_pf_handshake_cooldown_fails_fast():
     import time as _t
     _NS["_PF_HANDSHAKE_COOLDOWN"].clear()
     _NS["_PF_HANDSHAKE_COOLDOWN"]["/kc/x"] = _t.monotonic()
+    # 注入客户端缓存，绕过 kubeconfig 文件加载（熔断检查在 list pods 之前）
+    class _FakeCore:
+        def list_namespaced_pod(self, *a, **k):
+            raise AssertionError("冷却期内不应发起 K8s 调用")
+    _NS["_REMOTE_CLIENTS"]["/kc/x"] = _FakeCore()
     try:
         _NS["_remote_history_request"]({"kubeconfig": "/kc/x"}, "/p", {})
     except TimeoutError:
         pass
+    finally:
+        _NS["_REMOTE_CLIENTS"].pop("/kc/x", None)
     else:
         raise AssertionError("冷却期内应 fail-fast 抛 TimeoutError")
     finally:
