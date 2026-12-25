@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as _CfTimeoutError
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, urlencode, quote
+from urllib.parse import urlparse, parse_qs, urlencode
 
 import psycopg2
 import psycopg2.extras
@@ -190,18 +190,20 @@ _REMOTE_KEY_CACHE: dict[tuple, tuple] = {}
 _REMOTE_KEY_TTL = 60  # 秒
 _REMOTE_KEY_CACHE_LOCK = threading.Lock()
 _REMOTE_SOCK_TIMEOUT = int(os.environ.get("REMOTE_HISTORY_TIMEOUT", "30"))  # 隧道读写超时(秒)
-# fan-out 整体 deadline：as_completed(timeout=...) 的总预算（含建隧道+请求+读响应）。
-# 底层 K8s 调用各有 _request_timeout，这里是兜底——单集群挂死不拖垮整个聚合请求
-_REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "75"))
+_REMOTE_K8S_TIMEOUT = int(os.environ.get("REMOTE_K8S_TIMEOUT", "15"))      # 远程 K8s API 调用超时(秒)
+# 单目标最坏 15+15+15+30=75s，整体 deadline 留出余量
+_REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "100"))
 _REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT", "15"))
-# 握手超时熔断冷却（秒）：该窗口内同一目标直接 fail-fast，限制看门线程泄漏速率
-_REMOTE_PF_COOLDOWN = int(os.environ.get("REMOTE_PF_COOLDOWN", "60"))
-_PF_HANDSHAKE_COOLDOWN: dict = {}
-# 每目标在途握手看门线程数上限（Longwt123 P2①：泄漏封顶——冷却生效前的
-# 并发窗口内每个请求各开一个线程，超限 fail-fast）
-_REMOTE_PF_MAX_INFLIGHT = int(os.environ.get("REMOTE_PF_MAX_INFLIGHT", "5"))
-_PF_INFLIGHT: dict = {}
-_PF_INFLIGHT_LOCK = threading.Lock()
+# 每目标看门线程上限（单坏集群只耗尽自己的名额，不影响健康集群；挂死线程仍占名额）
+_REMOTE_PF_MAX_WATCHDOG = int(os.environ.get("REMOTE_PF_MAX_WATCHDOG", "4"))
+_PF_WATCHDOG_SEMS: dict = {}
+_PF_WATCHDOG_SEMS_LOCK = threading.Lock()
+# fan-out 入口并发上限 + 共享有界线程池（按 并发×目标数 配置）
+_REMOTE_FANOUT_MAX_CONCURRENCY = int(os.environ.get("REMOTE_FANOUT_MAX_CONCURRENCY", "3"))
+_REMOTE_FANOUT_SEM = threading.BoundedSemaphore(_REMOTE_FANOUT_MAX_CONCURRENCY)
+_REMOTE_FANOUT_POOL = ThreadPoolExecutor(
+    max_workers=max(8, _REMOTE_FANOUT_MAX_CONCURRENCY * max(1, len(REMOTE_HISTORY_TARGETS)) + 2),
+    thread_name_prefix="remote-fanout")
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -279,15 +281,13 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
         return cached[0]
 
     with _REMOTE_KEY_CACHE_LOCK:
-        # double-check：并发回源时后到者直接复用先到者的结果
         cached = _REMOTE_KEY_CACHE.get(cache_key)
         if cached and time.monotonic() - cached[1] < _REMOTE_KEY_TTL:
             return cached[0]
 
-    # Secret 读取（网络 IO）在锁外执行：持全局锁做 IO 会让 10 个目标的首次并发
-    # 读取串行化，慢/挂集群阻塞所有集群的 key 获取（review #76 二轮）。
-    # 代价是并发过期时可能重复读取（各读各的 Secret，幂等无害）。
-    secret = core.read_namespaced_secret(secret_name, ns, _request_timeout=60)
+    # Secret 读取（网络 IO）在锁外执行，避免 10 个目标的首次并发读取串行化；
+    # 并发过期时可能重复读取，幂等无害。
+    secret = core.read_namespaced_secret(secret_name, ns, _request_timeout=_REMOTE_K8S_TIMEOUT)
     raw = (secret.data or {}).get("keys.json", "")
     keys = json.loads(base64.b64decode(raw).decode()) if raw else {}
     key = _select_api_key(keys, caller)
@@ -300,30 +300,71 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
     return key
 
 
+def _target_watchdog_sem(target_key: str):
+    with _PF_WATCHDOG_SEMS_LOCK:
+        sem = _PF_WATCHDOG_SEMS.get(target_key)
+        if sem is None:
+            sem = threading.BoundedSemaphore(_REMOTE_PF_MAX_WATCHDOG)
+            _PF_WATCHDOG_SEMS[target_key] = sem
+        return sem
+
+
+def _open_portforward(core, pod: str, ns: str, port: int, target_key: str):
+    """建 pods/portforward 隧道；WebSocket 握手不受 _request_timeout 控制，
+    用 daemon 线程 + join 超时兜底，看门线程按目标设上限。"""
+    sem = _target_watchdog_sem(target_key)
+    if not sem.acquire(blocking=False):
+        raise TimeoutError("portforward handshake watchdog cap")
+    box = {"pf": None, "err": None, "abandoned": False}
+    lock = threading.Lock()
+
+    def _connect():
+        try:
+            try:
+                pf = portforward(
+                    core.connect_get_namespaced_pod_portforward,
+                    pod, ns, ports=str(port), _preload_content=False,
+                )
+            except Exception as e:
+                with lock:
+                    box["err"] = e
+                return
+            with lock:
+                if not box["abandoned"]:
+                    box["pf"] = pf
+                    return
+            try:
+                pf.close()
+            except Exception:
+                pass
+        finally:
+            sem.release()
+
+    try:
+        t = threading.Thread(target=_connect, daemon=True)
+        t.start()
+    except Exception:
+        sem.release()
+        raise
+    t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
+    with lock:
+        if box["pf"] is None and box["err"] is None:
+            box["abandoned"] = True
+            box["err"] = TimeoutError("portforward handshake timeout")
+        pf, err = box["pf"], box["err"]
+    if pf is None:
+        raise err
+    return pf
+
+
 def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, str]:
     """经 pods/portforward 隧道向目标 resource-api 发一个 GET，返回 (status, body)。"""
-    # 握手熔断（review #76 四轮）：上次超时的目标 60s 内直接 fail-fast，
-    # 不再发起任何 K8s 调用/握手——永久挂起的目标每请求泄漏一个看门线程
-    # （无法取消线程本身），熔断把泄漏速率限制为"每目标每分钟至多 1 个"。
-    # 哨兵必须是 None 而非 0（Longwt123 P1①：monotonic() < COOLDOWN 的进程
-    # 早期会把空表误判为冷却中）；空 kubeconfig 属配置错误，走 _remote_core_api
-    _pf_path = target.get("kubeconfig") or ""
-    if _pf_path:
-        _last_fail = _PF_HANDSHAKE_COOLDOWN.get(_pf_path)
-        if _last_fail is not None and time.monotonic() - _last_fail < _REMOTE_PF_COOLDOWN:
-            raise TimeoutError("portforward handshake cooldown")
-        # in-flight 上限（Longwt123 P2①：冷却生效前的并发窗口内，每个请求都
-        # 会各开一个看门线程；超限直接 fail-fast，泄漏线程数封顶）
-        _n = _PF_INFLIGHT.get(_pf_path, 0)
-        if _n >= _REMOTE_PF_MAX_INFLIGHT:
-            raise TimeoutError("portforward handshake backlog")
-
     core = _remote_core_api(target)
     ns = target.get("namespace", "arc-system")
     label = target.get("label_selector", "app=resource-api")
     port = int(target.get("port", 8080))
 
-    pods = core.list_namespaced_pod(ns, label_selector=label, _request_timeout=60)
+    pods = core.list_namespaced_pod(ns, label_selector=label, _request_timeout=_REMOTE_K8S_TIMEOUT)
     ready_pods = []
     for p in pods.items:
         st = p.status
@@ -346,60 +387,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     )
     req_path = path + ("?" + qs if qs else "")
 
-    # portforward 握手走 WebSocket，kubernetes==31.0.0 的 portforward_call 不会把
-    # _request_timeout 传给 create_websocket（review #76 二轮：参数无效，握手仍可能
-    # 永久挂起）。daemon 线程 + join 超时兜底：超时即放弃（泄漏一个 daemon 线程，
-    # 不阻塞请求线程；ThreadingHTTPServer 的入站线程必须能返回）。
-    _pf_box = {"pf": None, "err": None, "abandoned": False}
-    _pf_lock = threading.Lock()
-    if _pf_path:
-        _PF_INFLIGHT[_pf_path] = _PF_INFLIGHT.get(_pf_path, 0) + 1
-
-    def _pf_worker():
-        try:
-            pf = portforward(
-                core.connect_get_namespaced_pod_portforward,
-                pod, ns, ports=str(port), _preload_content=False,
-            )
-        except Exception as e:
-            with _pf_lock:
-                _pf_box["err"] = e
-            if _pf_path:
-                with _PF_INFLIGHT_LOCK:
-                    _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
-            return
-        with _pf_lock:
-            if _pf_box["abandoned"]:
-                # 主线程已超时放弃：锁内确认后锁外关闭，避免 websocket/fd 泄漏
-                pass
-            else:
-                _pf_box["pf"] = pf
-                if _pf_path:
-                    with _PF_INFLIGHT_LOCK:
-                        _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
-                return
-        try:
-            pf.close()
-        except Exception:
-            pass
-        finally:
-            if _pf_path:
-                with _PF_INFLIGHT_LOCK:
-                    _PF_INFLIGHT[_pf_path] = max(0, _PF_INFLIGHT.get(_pf_path, 1) - 1)
-
-    _pf_t = threading.Thread(target=_pf_worker, daemon=True)
-    _pf_t.start()
-    _pf_t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
-    with _pf_lock:
-        pf, err = _pf_box["pf"], _pf_box["err"]
-        if pf is None and err is None:
-            # join 超时且 worker 未完成：锁内置位（与 worker 的"发布 pf"互斥，
-            # 消除四轮指出的交错竞态），并记录熔断
-            _pf_box["abandoned"] = True
-            _PF_HANDSHAKE_COOLDOWN[_pf_path] = time.monotonic()
-            err = TimeoutError("portforward handshake timeout")
-    if pf is None:
-        raise err
+    pf = _open_portforward(core, pod, ns, port, target.get("kubeconfig") or "")
     try:
         sock = pf.socket(port)
         # 必须设超时：上游挂起时 recv 会永久阻塞，ThreadingHTTPServer 线程被占满后服务不可用
@@ -438,12 +426,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
 
 
 def _fail_code(e: BaseException) -> str:
-    """失败原因 → 短英文码（响应头用）。原始中文消息只进日志。
-
-    直接把异常消息 percent-encode 后放响应头会超长：10 个集群的常见中文异常
-    编码后每个 ~300 字符，截断到 180 只剩 2 个集群可见（review #76 二轮）。
-    短码（timeout / upstream-401 / RuntimeError…）短且 ASCII，10 集群全容纳。
-    """
+    """失败原因 → 短英文码（failed_clusters 用）。原始异常消息只进日志。"""
     if isinstance(e, TimeoutError) or "timeout" in str(e).lower():
         return "timeout"
     status = getattr(e, "status", None)
@@ -457,114 +440,62 @@ def _fail_code(e: BaseException) -> str:
     return name if name.isascii() else "error"
 
 
-def _header_safe(value: str) -> str:
-    """响应头值 ASCII 安全化：中文直接 send_header 触发 latin-1
-    UnicodeEncodeError（end_headers 之前抛出 → 连接关闭无响应，review #76 阻塞项）；
-    CR/LF 造成头注入。percent-encode + 总长上限兜底。
-    """
-    out = quote(str(value), safe=": -._~()[]/,@")
-    return out[:600]
-
-
 def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     """并发聚合所有 REMOTE_HISTORY_TARGETS 的 resource-api /envs/history。
 
-    响应格式与单集群转发完全一致（count/envs/has_more/limit/offset/total），
-    仅两条差异（设计评审确定）：
-    1. 每条 env 追加一个 cluster 字段——合并后区分来源（跨集群同名 env 常见）
-    2. 失败集群不进 body，只记入返回的 failed 列表（调用方放响应头），其余照常
-
-    聚合口径（review #76 契约复核）：上游实测 count == total（**总匹配数**，
-    非本页条数）——聚合 count/total 均为各集群总匹配数之和，与单集群语义一致；
-    has_more = 任一集群为 true；limit/offset 按上游规则归一（默认 200/0，
-    整数类型）。各集群自自分页（每集群上限，非全局上限）——跨集群统一翻页
-    是"纯聚合"的天然边界。
-
-    超时：整体 deadline（_REMOTE_FANOUT_TIMEOUT），到期未完成的集群记
-    fanout-timeout 并放弃等待（executor shutdown(wait=False)）；底层 K8s
-    调用各自带 _request_timeout（与 #65 同风格），单集群挂死不会拖垮整个请求。
+    每条 env 追加 cluster 字段；单集群失败跳过，失败原因放 result["failed_clusters"]。
+    聚合口径：count/total 为各集群总匹配数之和（total 仅在所有成功集群都上报时输出），
+    has_more 为任一集群为真；limit/offset 各集群自自分页（每集群上限，非全局上限）。
+    返回 (result, 成功集群数)，全失败由调用方转 502。
     """
     targets = dict(REMOTE_HISTORY_TARGETS)
     if cluster_filter:
         if cluster_filter not in targets:
             raise KeyError(cluster_filter)
         targets = {cluster_filter: targets[cluster_filter]}
-    # handler 传入的受保护目标（token 不匹配）：跳过并记 failed，不进上游
-    _protected = [n for n in (query.get("_protected_skip") or []) if n in targets]
-    for name in _protected:
+    protected = [n for n in (query.get("_protected_skip") or []) if n in targets]
+    for name in protected:
         targets.pop(name)
 
     limit_int = query.get("_limit_int", 200)
     offset_int = query.get("_offset_int", 0)
-    # 受保护跳过的目标直接计入 failed（响应头可见，review #76 三轮）
-    envs, failed = [], [f"{n}:protected-skip" for n in _protected]
+    envs = []
+    failed = [f"{n}:protected-skip" for n in protected]
     count, total, has_more = 0, 0, False
-    total_seen = False
-    ok_clusters = 0      # 成功收敛的集群数（全失败判 502 用）
-    total_reporters = 0  # 上报了 total 的成功集群数（部分上报则不输出 total，五轮④）
+    ok_clusters = total_reporters = 0
     if not targets:
-        # 全部目标被 protected-skip 时也要带 failed（review #76 四轮：
-        # 调用方须能区分"没有数据"和"所有目标被跳过"）；total=0 保持
-        # 与成功响应的键集一致（Longwt123 P3①）
         return {"count": 0, "total": 0, "envs": [], "has_more": False,
-                "limit": limit_int, "offset": offset_int}, failed, 0
+                "limit": limit_int, "offset": offset_int,
+                "failed_clusters": failed}, 0
 
     def _fetch(name: str, target: dict):
         status, body = _remote_history_request(target, "/api/v1/envs/history", query)
         if status != 200:
             raise RuntimeError(f"upstream status {status}")
-        data = json.loads(body)  # 非 JSON 由异常路径统一接住
-        if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
-            raise RuntimeError("upstream response shape invalid")
-        return data
+        return json.loads(body)
 
     def _consume(name: str, fut):
-        """收敛一个已完成 future 的结果/异常（正常路径与超时路径共用）。
-
-        整个解析/校验/累加都在约束内（review #76 五轮②）：单集群畸形响应
-        （count 非 int、envs 混入非 dict 等）只判该集群失败，不抛到外层
-        打挂整个聚合。
-        """
-        nonlocal envs, failed, count, total, has_more, total_seen, ok_clusters, total_reporters
+        nonlocal envs, count, total, has_more, ok_clusters, total_reporters
         try:
             data = fut.result()
-            if not isinstance(data, dict) or not isinstance(data.get("envs"), list):
-                raise ValueError("shape-invalid")
-            _count = data.get("count")
-            if not isinstance(_count, int):
-                # count 类型畸形视为该集群 shape-invalid 整体失败（五轮②：
-                # 与"尽量收敛"相比，失败可见性更重要——部分字段坏掉的响应
-                # 其它字段也不可信）
-                raise ValueError("shape-invalid")
-
-            if not all(isinstance(e, dict) for e in data["envs"]):
-                # 混入非 dict = shape-invalid 整体失败（与 count 畸形同规则，
-                # 五轮②：坏元素会打挂 envs.sort，部分坏掉的响应整体不可信）
+            if (not isinstance(data, dict) or not isinstance(data.get("envs"), list)
+                    or not isinstance(data.get("count"), int)
+                    or not all(isinstance(e, dict) for e in data["envs"])):
                 raise ValueError("shape-invalid")
             for env in data["envs"]:
                 env["cluster"] = name
             envs.extend(data["envs"])
-            count += _count
+            count += data["count"]
             if isinstance(data.get("total"), int):
                 total += data["total"]
-                total_seen = True
                 total_reporters += 1
             has_more = has_more or bool(data.get("has_more"))
             ok_clusters += 1
         except Exception as e:
-            # 不把上游原始 body/地址回给调用方，仅服务端日志 + 响应头可见
             log.error(f"[remote-fanout] {name} 失败（跳过）: {e}")
             failed.append(f"{name}:{_fail_code(e)}")
-            # 超时类失败记入该目标的握手冷却（五轮③：熔断不再只覆盖握手超时，
-            # list/secret/整体超时同样进入冷却，限制 worker 线程的存活放大）
-            if isinstance(e, (TimeoutError, _CfTimeoutError)) or "timeout" in str(e).lower():
-                _kc = REMOTE_HISTORY_TARGETS.get(name, {}).get("kubeconfig") or ""
-                if _kc:
-                    _PF_HANDSHAKE_COOLDOWN[_kc] = time.monotonic()
 
-    workers = min(8, len(targets))
-    pool = ThreadPoolExecutor(max_workers=workers)
-    futures = {pool.submit(_fetch, n, t): n for n, t in targets.items()}
+    futures = {_REMOTE_FANOUT_POOL.submit(_fetch, n, t): n for n, t in targets.items()}
     processed = set()
     try:
         for fut in as_completed(futures, timeout=_REMOTE_FANOUT_TIMEOUT):
@@ -572,10 +503,6 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
             processed.add(name)
             _consume(name, fut)
     except (TimeoutError, _CfTimeoutError):
-        # as_completed 的整体 deadline 到期（Python <3.11 抛
-        # concurrent.futures._base.TimeoutError，3.11+ 是 builtin 别名）。
-        # 已完成但未被 as_completed yield 的（race），按正常路径收敛；
-        # 未完成的记 fanout-timeout——两类都不允许静默丢失（review #76 三轮）。
         for fut, name in futures.items():
             if name in processed:
                 continue
@@ -583,20 +510,18 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
                 processed.add(name)
                 _consume(name, fut)
             else:
+                fut.cancel()
                 log.error(f"[remote-fanout] {name} 整体超时（放弃等待）")
                 failed.append(f"{name}:fanout-timeout")
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
 
-    # 各集群结果按集群名稳定排序，避免并发完成顺序导致翻页不稳定
     envs.sort(key=lambda e: e.get("cluster", ""))
+    failed.sort()
     result = {"count": count, "envs": envs, "has_more": has_more,
-              "limit": limit_int, "offset": offset_int}
-    # 只有全部成功集群都上报了 total 才输出（五轮④：部分上报的求和会静默
-    # 少算，被当成权威值误导调用方；缺失时省略键）
-    if total_seen and total_reporters == ok_clusters and ok_clusters > 0:
+              "limit": limit_int, "offset": offset_int,
+              "failed_clusters": failed}
+    if ok_clusters > 0 and total_reporters == ok_clusters:
         result["total"] = total
-    return result, failed, ok_clusters
+    return result, ok_clusters
 
 
 # ──────────────────────────────────────────────────────────
@@ -3847,8 +3772,8 @@ class Handler(BaseHTTPRequestHandler):
     def _remote_history_fanout(self, params):
         """GET /api/v1/envs/remote-history：聚合所有远程集群的 history。
 
-        响应格式与单集群转发一致（仅 env 加 cluster 字段）；单集群失败跳过、
-        经响应头 X-Remote-Failed-Clusters 可见，不影响其余集群结果。
+        每条 env 追加 cluster 字段；单集群失败跳过，失败原因在 body 的
+        failed_clusters 字段；全部目标失败返回 502。
         """
         st_str = params.get("start_time", [None])[0]
         et_str = params.get("end_time",   [None])[0]
@@ -3913,39 +3838,34 @@ class Handler(BaseHTTPRequestHandler):
                         target["access_token"].encode("utf-8", "replace")):
                     query.setdefault("_protected_skip", []).append(name)
 
+        if not _REMOTE_FANOUT_SEM.acquire(blocking=False):
+            return self._ok(
+                {"error": "fanout busy", "count": 0, "envs": [],
+                 "failed_clusters": []}, 503)
         try:
-            result, failed, ok_clusters = _remote_fanout_history(query, cluster)
+            result, ok_clusters = _remote_fanout_history(query, cluster)
         except KeyError:
             return self._err(f"未配置远程集群: {cluster}", 404)
         except Exception as e:
-            # 固定文案：原始异常可能含内部地址/细节（与单集群路由的做法一致，
-            # review #76 五轮⑤），细节只进日志
             log.error(f"[remote-fanout] 聚合失败: {e}")
             return self._ok(
-                {"error": "fanout failed", "count": 0, "envs": []}, 502)
+                {"error": "fanout failed", "count": 0, "envs": [],
+                 "failed_clusters": []}, 502)
+        finally:
+            _REMOTE_FANOUT_SEM.release()
 
-        # 全部目标失败（零成功且非纯 protected-skip）时 502（五轮①+七轮新①：
-        # 判据是 ok_clusters==0 而非 count==0——其余集群"恰好空数据"是合法空
-        # 结果不算故障）。502 响应同样带失败头与 CORS（七轮新④）
         status = 200
-        _skip_only = all(f.endswith(":protected-skip") for f in failed) if failed else True
-        if failed and ok_clusters == 0 and not _skip_only:
+        failed = result.get("failed_clusters") or []
+        skip_only = all(f.endswith(":protected-skip") for f in failed) if failed else True
+        if failed and ok_clusters == 0 and not skip_only:
             log.error(f"[remote-fanout] 全部目标失败: {failed}")
-            result = {"error": "all targets failed", "count": 0, "envs": []}
+            result["error"] = "all targets failed"
             status = 502
 
         body = json.dumps(result, ensure_ascii=False, indent=2)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
-        # CORS：跨域 fetch/XHR 默认读不到自定义头，必须显式 Expose
-        # （review #76 三轮：前端会把部分集群失败误判为完整成功）
-        self.send_header("Access-Control-Expose-Headers", "X-Remote-Failed-Clusters")
-        if failed:
-            # header 值 ASCII 安全化：中文异常消息 latin-1 编码失败会把响应打崩
-            # （review #76 阻塞项）；percent-encode 保信息且防 CR/LF 注入
-            self.send_header("X-Remote-Failed-Clusters",
-                             _header_safe(", ".join(failed)))
         self.end_headers()
         self.wfile.write(body.encode())
 

@@ -1,12 +1,15 @@
 # pod-history-api 远程 history 聚合（fan-out）专用凭证模板
-# 前置：模板含 SA/Role/RoleBinding + token Secret（线上用 kubectl apply 后
-# 取 token 组 kubeconfig 入 vault；当前 10 集群已线上创建，本文件用于重建/新集群接入）
 # 在每个 resource-api 集群执行（10 个目标，2026-12-24 已线上创建）：
-# subject: ServiceAccount arc-system/pod-history-remote
-# kubeconfig 存入 Vault（npu-exporter 抽屉 remote<集群> key），api-server 经
-# pods/portforward 访问 arc-system/resource-api，api-key 走抽屉机制
-# （caller=pod-history-reader，各集群唯一）。本文件是 wlcb-prtest 模板的统一推广，
-# 旧 pod-history-wlcb-prtest 身份随新方案上线后退役。
+# apply 后为 SA arc-system/pod-history-remote 建长期 token 组 kubeconfig，
+# 存入 Vault（npu-exporter 抽屉 remote<集群> key）；api-server 经 pods/portforward
+# 访问 arc-system/resource-api，api-key 按 caller=pod-history-reader 取。
+# 本文件是 wlcb-prtest 模板的统一推广，旧身份随新方案上线后退役。
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pod-history-remote
+  namespace: arc-system
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
