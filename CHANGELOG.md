@@ -111,6 +111,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 - `_init_db` 迁移顺序：`ALTER TABLE ADD COLUMN source` 必须在 `CREATE INDEX idx_source` 之前执行。原顺序在存量表（`CREATE TABLE IF NOT EXISTS` 跳过）上会因 `source` 列不存在导致建索引崩溃、服务无法启动
 - `_MIGRATE_SQL` 中 `source` 默认值 `'plain'` 更正为 `'unknown'`，与建表 SQL 一致；去掉其中重复的 `idx_source` 建索引（统一由 `_ensure_indexes` 负责）
 
+### Removed
+- 删除已退役的 `rbac/pod-history-wlcb-prtest.yaml`（wlcb 旧身份 `arc-system/pod-history-wlcb-prtest` 已从集群清理，`/history/wlcb` 统一走 `arc-system/pod-history-remote`）
+
 ---
 
 ## [2026-09-16]
