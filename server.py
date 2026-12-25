@@ -191,10 +191,18 @@ _REMOTE_KEY_TTL = 60  # 秒
 _REMOTE_KEY_CACHE_LOCK = threading.Lock()
 _REMOTE_SOCK_TIMEOUT = int(os.environ.get("REMOTE_HISTORY_TIMEOUT", "30"))  # 隧道读写超时(秒)
 _REMOTE_K8S_TIMEOUT = int(os.environ.get("REMOTE_K8S_TIMEOUT", "15"))      # 远程 K8s API 调用超时(秒)
-_REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "75"))  # fan-out 整体 deadline(秒)
+# 单目标最坏 15+15+15+30=75s，整体 deadline 留出余量
+_REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "100"))
 _REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT", "15"))
-# 共享有界线程池：限制 fan-out 全局并发线程数（不再每请求新建线程池）
-_REMOTE_FANOUT_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="remote-fanout")
+# 看门线程上限（上限耗尽直接 fail-fast；挂死的线程仍占用名额，防止泄漏线性增长）
+_REMOTE_PF_MAX_WATCHDOG = int(os.environ.get("REMOTE_PF_MAX_WATCHDOG", "32"))
+_REMOTE_PF_WATCHDOG_SEM = threading.BoundedSemaphore(_REMOTE_PF_MAX_WATCHDOG)
+# fan-out 入口并发上限 + 共享有界线程池（每个请求最多 10 个目标）
+_REMOTE_FANOUT_MAX_CONCURRENCY = int(os.environ.get("REMOTE_FANOUT_MAX_CONCURRENCY", "3"))
+_REMOTE_FANOUT_SEM = threading.BoundedSemaphore(_REMOTE_FANOUT_MAX_CONCURRENCY)
+_REMOTE_FANOUT_POOL = ThreadPoolExecutor(
+    max_workers=max(8, _REMOTE_FANOUT_MAX_CONCURRENCY * 10 + 2),
+    thread_name_prefix="remote-fanout")
 
 
 def _remote_core_api(target: dict) -> k8s_client.CoreV1Api:
@@ -293,31 +301,40 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
 
 def _open_portforward(core, pod: str, ns: str, port: int):
     """建 pods/portforward 隧道；WebSocket 握手不受 _request_timeout 控制，
-    用 daemon 线程 + join 超时兜底（超时即放弃，不阻塞请求线程）。"""
+    用 daemon 线程 + join 超时兜底，全局看门线程数有上限。"""
+    if not _REMOTE_PF_WATCHDOG_SEM.acquire(blocking=False):
+        raise TimeoutError("portforward handshake watchdog cap")
     box = {"pf": None, "err": None, "abandoned": False}
     lock = threading.Lock()
 
     def _connect():
         try:
-            pf = portforward(
-                core.connect_get_namespaced_pod_portforward,
-                pod, ns, ports=str(port), _preload_content=False,
-            )
-        except Exception as e:
-            with lock:
-                box["err"] = e
-            return
-        with lock:
-            if not box["abandoned"]:
-                box["pf"] = pf
+            try:
+                pf = portforward(
+                    core.connect_get_namespaced_pod_portforward,
+                    pod, ns, ports=str(port), _preload_content=False,
+                )
+            except Exception as e:
+                with lock:
+                    box["err"] = e
                 return
-        try:
-            pf.close()
-        except Exception:
-            pass
+            with lock:
+                if not box["abandoned"]:
+                    box["pf"] = pf
+                    return
+            try:
+                pf.close()
+            except Exception:
+                pass
+        finally:
+            _REMOTE_PF_WATCHDOG_SEM.release()
 
-    t = threading.Thread(target=_connect, daemon=True)
-    t.start()
+    try:
+        t = threading.Thread(target=_connect, daemon=True)
+        t.start()
+    except Exception:
+        _REMOTE_PF_WATCHDOG_SEM.release()
+        raise
     t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
     with lock:
         if box["pf"] is None and box["err"] is None:
@@ -398,12 +415,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
 
 
 def _fail_code(e: BaseException) -> str:
-    """失败原因 → 短英文码（响应头用）。原始中文消息只进日志。
-
-    直接把异常消息 percent-encode 后放响应头会超长：10 个集群的常见中文异常
-    编码后每个 ~300 字符，截断到 180 只剩 2 个集群可见（review #76 二轮）。
-    短码（timeout / upstream-401 / RuntimeError…）短且 ASCII，10 集群全容纳。
-    """
+    """失败原因 → 短英文码（failed_clusters 用）。原始异常消息只进日志。"""
     if isinstance(e, TimeoutError) or "timeout" in str(e).lower():
         return "timeout"
     status = getattr(e, "status", None)
@@ -441,7 +453,7 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
     count, total, has_more = 0, 0, False
     ok_clusters = total_reporters = 0
     if not targets:
-        return {"count": 0, "envs": [], "has_more": False,
+        return {"count": 0, "total": 0, "envs": [], "has_more": False,
                 "limit": limit_int, "offset": offset_int,
                 "failed_clusters": failed}, 0
 
@@ -487,10 +499,12 @@ def _remote_fanout_history(query: dict, cluster_filter: str = None) -> tuple:
                 processed.add(name)
                 _consume(name, fut)
             else:
+                fut.cancel()
                 log.error(f"[remote-fanout] {name} 整体超时（放弃等待）")
                 failed.append(f"{name}:fanout-timeout")
 
     envs.sort(key=lambda e: e.get("cluster", ""))
+    failed.sort()
     result = {"count": count, "envs": envs, "has_more": has_more,
               "limit": limit_int, "offset": offset_int,
               "failed_clusters": failed}
@@ -3813,6 +3827,10 @@ class Handler(BaseHTTPRequestHandler):
                         target["access_token"].encode("utf-8", "replace")):
                     query.setdefault("_protected_skip", []).append(name)
 
+        if not _REMOTE_FANOUT_SEM.acquire(blocking=False):
+            return self._ok(
+                {"error": "fanout busy", "count": 0, "envs": [],
+                 "failed_clusters": []}, 503)
         try:
             result, ok_clusters = _remote_fanout_history(query, cluster)
         except KeyError:
@@ -3822,6 +3840,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(
                 {"error": "fanout failed", "count": 0, "envs": [],
                  "failed_clusters": []}, 502)
+        finally:
+            _REMOTE_FANOUT_SEM.release()
 
         status = 200
         failed = result.get("failed_clusters") or []

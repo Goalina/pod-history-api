@@ -309,8 +309,10 @@ curl "http://localhost:18080/api/v1/envs/history?start_time=2026-07-01T00:00:00Z
 | `REMOTE_HISTORY_TARGETS` | — | 远程集群代理目标（JSON，key=集群标识，见 `GET /api/v1/envs/history/<cluster>`）；仅 api 模式使用 |
 | `REMOTE_HISTORY_TIMEOUT` | `30` | 远程代理隧道 socket 读写超时（秒） |
 | `REMOTE_K8S_TIMEOUT` | `15` | 远程 K8s API 调用超时（秒）：list pod / 读 api-key Secret |
-| `REMOTE_FANOUT_TIMEOUT` | `75` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
+| `REMOTE_FANOUT_TIMEOUT` | `100` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
 | `REMOTE_PF_HANDSHAKE_TIMEOUT` | `15` | portforward 隧道握手超时（秒）：WebSocket 握手不受 `_request_timeout` 控制，用看门线程兜底 |
+| `REMOTE_PF_MAX_WATCHDOG` | `32` | portforward 握手看门线程上限：超限 fail-fast（防挂死线程无限增长） |
+| `REMOTE_FANOUT_MAX_CONCURRENCY` | `3` | fan-out 入口并发上限，超限返回 503；共享线程池按 `并发×10+2` 配置 |
 
 ---
 

@@ -156,23 +156,24 @@ def test_api_key_cache_isolated_per_target():
 
 def test_fanout_overall_timeout_aborts_pending():
     import time as _t
-    _NS["_REMOTE_FANOUT_TIMEOUT"] = 1
+    _NS["_REMOTE_FANOUT_TIMEOUT"] = 0.4
     try:
         _setup({"fast": {}, "slow": {}}, {})
         def fake_request(target, path, query):
             if target.get("_test_name") == "slow":
-                _t.sleep(2.5)
+                _t.sleep(0.9)
             return 200, '{"count":1,"envs":[{"env_id":"fast-0"}],"has_more":false}'
         _NS["_remote_history_request"] = fake_request
         t0 = _t.monotonic()
         result, ok = _NS["_remote_fanout_history"](QUERY)
         elapsed = _t.monotonic() - t0
-        assert elapsed < 2.0, f"deadline 未生效: {elapsed:.1f}s"
+        assert elapsed < 0.8, f"deadline 未生效: {elapsed:.1f}s"
         assert ok == 1 and result["count"] == 1
         assert "slow:fanout-timeout" in result["failed_clusters"]
         assert all(e.get("cluster") != "slow" for e in result["envs"])
     finally:
-        _NS["_REMOTE_FANOUT_TIMEOUT"] = 75
+        _t.sleep(0.6)  # 等共享池里的 slow 任务结束
+        _NS["_REMOTE_FANOUT_TIMEOUT"] = 100
 
 
 def test_fanout_completed_but_unconsumed_not_lost():
@@ -196,7 +197,7 @@ def test_fanout_completed_but_unconsumed_not_lost():
         finally:
             _NS["as_completed"] = real_as_completed
     finally:
-        _NS["_REMOTE_FANOUT_TIMEOUT"] = 75
+        _NS["_REMOTE_FANOUT_TIMEOUT"] = 100
 
 
 def test_fanout_protected_target_skipped_without_token():
@@ -214,8 +215,8 @@ def test_fanout_all_protected_returns_failed_not_empty():
     query = dict(QUERY)
     query["_protected_skip"] = ["a", "b"]
     result, ok = _NS["_remote_fanout_history"](query)
-    assert ok == 0 and result["count"] == 0 and result["envs"] == []
-    assert sorted(result["failed_clusters"]) == ["a:protected-skip", "b:protected-skip"]
+    assert ok == 0 and result["count"] == 0 and result["total"] == 0 and result["envs"] == []
+    assert result["failed_clusters"] == ["a:protected-skip", "b:protected-skip"]
 
 
 def test_fanout_malformed_count_isolated_per_cluster():
@@ -258,8 +259,8 @@ def test_fanout_empty_ok_with_failures_is_not_all_failed():
 def test_open_portforward_handshake_timeout():
     import time as _t
     orig_timeout, orig_pf = _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"], _NS["portforward"]
-    _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"] = 1
-    _NS["portforward"] = lambda *a, **k: _t.sleep(1.5)
+    _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"] = 0.3
+    _NS["portforward"] = lambda *a, **k: _t.sleep(0.6)
     fake_core = type("C", (), {"connect_get_namespaced_pod_portforward": lambda *a, **k: None})()
     try:
         t0 = _t.monotonic()
@@ -269,10 +270,38 @@ def test_open_portforward_handshake_timeout():
             assert "handshake" in str(e)
         else:
             raise AssertionError("握手超时应抛 TimeoutError")
-        assert _t.monotonic() - t0 < 1.4
+        assert _t.monotonic() - t0 < 0.55
     finally:
+        _t.sleep(0.5)  # 等看门线程结束并释放信号量
         _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"] = orig_timeout
         _NS["portforward"] = orig_pf
+
+
+def test_open_portforward_watchdog_cap():
+    sem = _NS["_REMOTE_PF_WATCHDOG_SEM"]
+    got = 0
+    while sem.acquire(blocking=False):
+        got += 1
+    fake_core = type("C", (), {"connect_get_namespaced_pod_portforward": lambda *a, **k: None})()
+    try:
+        try:
+            _NS["_open_portforward"](fake_core, "p", "ns", 8080)
+        except TimeoutError as e:
+            assert "watchdog" in str(e)
+        else:
+            raise AssertionError("看门线程上限应 fail-fast")
+    finally:
+        for _ in range(got):
+            sem.release()
+
+
+def test_fanout_failed_clusters_sorted():
+    _setup({"z": {}, "a": {}}, {})
+    _NS["_remote_history_request"] = lambda t, p, q: (_ for _ in ()).throw(RuntimeError("boom"))
+    result, ok = _NS["_remote_fanout_history"](QUERY)
+    assert ok == 0
+    names = [f.split(":", 1)[0] for f in result["failed_clusters"]]
+    assert names == sorted(names)
 
 
 if __name__ == "__main__":

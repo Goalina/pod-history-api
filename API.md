@@ -89,9 +89,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 - `start_time`/`end_time` 必填，透传各集群；`cluster` 可选（单查一个，须为配置的目标名）
 - 每条 `envs[]` 追加 `cluster` 字段标识来源，按集群名稳定排序
-- 单集群失败跳过，失败原因放在 body 的 `failed_clusters`（`"<集群>:<短错误码>"`），HTTP 仍 200；
-  **全部目标失败**（零成功且非纯 protected-skip）返回 502，body 同样含 `failed_clusters`
-- 聚合口径：`count`/`total` 为各集群**总匹配数**之和（上游 count 即总匹配数，非本页条数；`total` 仅在所有成功集群都上报时输出）；
+- 单集群失败跳过，失败原因放在 body 的 `failed_clusters`（`"<集群>:<短错误码>"`，按集群名排序），HTTP 仍 200；
+  **全部目标失败**（零成功且非纯 protected-skip）返回 502，body 同样含 `failed_clusters`；入口并发超过上限返回 503（`fanout busy`）
+- 聚合口径：`count`/`total` 为各集群**总匹配数**之和（上游 count 即总匹配数，非本页条数；`total` 仅在所有成功集群都上报时输出，全 protected-skip 时为 0）；
   `has_more` 为任一集群为真；`limit`/`offset` 透传给各集群、各集群自自分页——**跨集群统一翻页不可用**（每集群上限，非全局上限）
 - 入口校验：`limit` 1~1000、`offset` ≥ 0、非法参数 400（防上游 422 被吞成集群故障）
 - 目标配置 `access_token` 时：单查须带匹配 token（401 否则）；全量查询时受保护目标计入 `protected-skip` 跳过
