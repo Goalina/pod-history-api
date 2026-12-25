@@ -194,14 +194,15 @@ _REMOTE_K8S_TIMEOUT = int(os.environ.get("REMOTE_K8S_TIMEOUT", "15"))      # 远
 # 单目标最坏 15+15+15+30=75s，整体 deadline 留出余量
 _REMOTE_FANOUT_TIMEOUT = int(os.environ.get("REMOTE_FANOUT_TIMEOUT", "100"))
 _REMOTE_PF_HANDSHAKE_TIMEOUT = int(os.environ.get("REMOTE_PF_HANDSHAKE_TIMEOUT", "15"))
-# 看门线程上限（上限耗尽直接 fail-fast；挂死的线程仍占用名额，防止泄漏线性增长）
-_REMOTE_PF_MAX_WATCHDOG = int(os.environ.get("REMOTE_PF_MAX_WATCHDOG", "32"))
-_REMOTE_PF_WATCHDOG_SEM = threading.BoundedSemaphore(_REMOTE_PF_MAX_WATCHDOG)
-# fan-out 入口并发上限 + 共享有界线程池（每个请求最多 10 个目标）
+# 每目标看门线程上限（单坏集群只耗尽自己的名额，不影响健康集群；挂死线程仍占名额）
+_REMOTE_PF_MAX_WATCHDOG = int(os.environ.get("REMOTE_PF_MAX_WATCHDOG", "4"))
+_PF_WATCHDOG_SEMS: dict = {}
+_PF_WATCHDOG_SEMS_LOCK = threading.Lock()
+# fan-out 入口并发上限 + 共享有界线程池（按 并发×目标数 配置）
 _REMOTE_FANOUT_MAX_CONCURRENCY = int(os.environ.get("REMOTE_FANOUT_MAX_CONCURRENCY", "3"))
 _REMOTE_FANOUT_SEM = threading.BoundedSemaphore(_REMOTE_FANOUT_MAX_CONCURRENCY)
 _REMOTE_FANOUT_POOL = ThreadPoolExecutor(
-    max_workers=max(8, _REMOTE_FANOUT_MAX_CONCURRENCY * 10 + 2),
+    max_workers=max(8, _REMOTE_FANOUT_MAX_CONCURRENCY * max(1, len(REMOTE_HISTORY_TARGETS)) + 2),
     thread_name_prefix="remote-fanout")
 
 
@@ -299,10 +300,20 @@ def _remote_api_key(core: k8s_client.CoreV1Api, target: dict) -> str:
     return key
 
 
-def _open_portforward(core, pod: str, ns: str, port: int):
+def _target_watchdog_sem(target_key: str):
+    with _PF_WATCHDOG_SEMS_LOCK:
+        sem = _PF_WATCHDOG_SEMS.get(target_key)
+        if sem is None:
+            sem = threading.BoundedSemaphore(_REMOTE_PF_MAX_WATCHDOG)
+            _PF_WATCHDOG_SEMS[target_key] = sem
+        return sem
+
+
+def _open_portforward(core, pod: str, ns: str, port: int, target_key: str):
     """建 pods/portforward 隧道；WebSocket 握手不受 _request_timeout 控制，
-    用 daemon 线程 + join 超时兜底，全局看门线程数有上限。"""
-    if not _REMOTE_PF_WATCHDOG_SEM.acquire(blocking=False):
+    用 daemon 线程 + join 超时兜底，看门线程按目标设上限。"""
+    sem = _target_watchdog_sem(target_key)
+    if not sem.acquire(blocking=False):
         raise TimeoutError("portforward handshake watchdog cap")
     box = {"pf": None, "err": None, "abandoned": False}
     lock = threading.Lock()
@@ -327,13 +338,13 @@ def _open_portforward(core, pod: str, ns: str, port: int):
             except Exception:
                 pass
         finally:
-            _REMOTE_PF_WATCHDOG_SEM.release()
+            sem.release()
 
     try:
         t = threading.Thread(target=_connect, daemon=True)
         t.start()
     except Exception:
-        _REMOTE_PF_WATCHDOG_SEM.release()
+        sem.release()
         raise
     t.join(timeout=_REMOTE_PF_HANDSHAKE_TIMEOUT)
     with lock:
@@ -376,7 +387,7 @@ def _remote_history_request(target: dict, path: str, query: dict) -> tuple[int, 
     )
     req_path = path + ("?" + qs if qs else "")
 
-    pf = _open_portforward(core, pod, ns, port)
+    pf = _open_portforward(core, pod, ns, port, target.get("kubeconfig") or "")
     try:
         sock = pf.socket(port)
         # 必须设超时：上游挂起时 recv 会永久阻塞，ThreadingHTTPServer 线程被占满后服务不可用

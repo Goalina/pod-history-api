@@ -155,24 +155,27 @@ def test_api_key_cache_isolated_per_target():
 
 
 def test_fanout_overall_timeout_aborts_pending():
-    import time as _t
+    import threading, time as _t
+    release, done = threading.Event(), threading.Event()
     _NS["_REMOTE_FANOUT_TIMEOUT"] = 0.4
     try:
         _setup({"fast": {}, "slow": {}}, {})
         def fake_request(target, path, query):
             if target.get("_test_name") == "slow":
-                _t.sleep(0.9)
+                release.wait(5)
+                done.set()
             return 200, '{"count":1,"envs":[{"env_id":"fast-0"}],"has_more":false}'
         _NS["_remote_history_request"] = fake_request
         t0 = _t.monotonic()
         result, ok = _NS["_remote_fanout_history"](QUERY)
         elapsed = _t.monotonic() - t0
-        assert elapsed < 0.8, f"deadline 未生效: {elapsed:.1f}s"
+        assert elapsed < 2.0, f"deadline 未生效: {elapsed:.2f}s"
         assert ok == 1 and result["count"] == 1
         assert "slow:fanout-timeout" in result["failed_clusters"]
         assert all(e.get("cluster") != "slow" for e in result["envs"])
     finally:
-        _t.sleep(0.6)  # 等共享池里的 slow 任务结束
+        release.set()       # 放行共享池里的 slow 任务并等它真正结束
+        done.wait(2)
         _NS["_REMOTE_FANOUT_TIMEOUT"] = 100
 
 
@@ -257,39 +260,50 @@ def test_fanout_empty_ok_with_failures_is_not_all_failed():
 
 
 def test_open_portforward_handshake_timeout():
-    import time as _t
+    import threading, time as _t
+    release, closed = threading.Event(), threading.Event()
+    class FakePF:
+        def close(self):
+            closed.set()
     orig_timeout, orig_pf = _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"], _NS["portforward"]
     _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"] = 0.3
-    _NS["portforward"] = lambda *a, **k: _t.sleep(0.6)
+    def fake_pf(*a, **k):
+        release.wait(5)
+        return FakePF()
+    _NS["portforward"] = fake_pf
     fake_core = type("C", (), {"connect_get_namespaced_pod_portforward": lambda *a, **k: None})()
     try:
         t0 = _t.monotonic()
         try:
-            _NS["_open_portforward"](fake_core, "p", "ns", 8080)
+            _NS["_open_portforward"](fake_core, "p", "ns", 8080, "/kc/t")
         except TimeoutError as e:
             assert "handshake" in str(e)
         else:
             raise AssertionError("握手超时应抛 TimeoutError")
-        assert _t.monotonic() - t0 < 0.55
+        assert _t.monotonic() - t0 < 2.0
     finally:
-        _t.sleep(0.5)  # 等看门线程结束并释放信号量
+        release.set()        # 放行看门线程；abandoned 分支会 close 后释放名额
+        closed.wait(2)
         _NS["_REMOTE_PF_HANDSHAKE_TIMEOUT"] = orig_timeout
         _NS["portforward"] = orig_pf
 
 
-def test_open_portforward_watchdog_cap():
-    sem = _NS["_REMOTE_PF_WATCHDOG_SEM"]
+def test_open_portforward_watchdog_cap_per_target():
+    sem = _NS["_target_watchdog_sem"]("/kc/cap")
     got = 0
     while sem.acquire(blocking=False):
         got += 1
     fake_core = type("C", (), {"connect_get_namespaced_pod_portforward": lambda *a, **k: None})()
     try:
         try:
-            _NS["_open_portforward"](fake_core, "p", "ns", 8080)
+            _NS["_open_portforward"](fake_core, "p", "ns", 8080, "/kc/cap")
         except TimeoutError as e:
             assert "watchdog" in str(e)
         else:
             raise AssertionError("看门线程上限应 fail-fast")
+        other = _NS["_target_watchdog_sem"]("/kc/other")
+        assert other is not sem and other.acquire(blocking=False)
+        other.release()
     finally:
         for _ in range(got):
             sem.release()
