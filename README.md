@@ -255,6 +255,10 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 curl "http://localhost:18080/api/v1/envs/history/wlcb?start_time=2026-10-10T00:00:00Z&end_time=2026-10-12T00:00:00Z"
 ```
 
+### `GET /api/v1/envs/remote-history`（全集群聚合）
+
+并发查询全部远程集群并合并返回，每条 env 带 `cluster` 字段；单集群失败跳过并记入 body 的 `failed_clusters`，全部失败返回 502。详见 [API.md](./API.md)。
+
 ### `GET /api/v1/clusters/capacity`
 
 各集群加速卡数快照（每集群每 5 分钟一条，保留 30 天）。参数：`cluster`（可选）、`start_time`/`end_time`（可选，**不带则返回各集群最新一条**，带则返回区间内全部）。每条含 `total_cards` / `used_cards` / `available_cards`、`node_cards`/`node_used`（`node_ip -> 卡数`）与 `nodes`（节点级明细：`node_ip`/`resource_name`/`service_type`/`cards`/`used`）。详见 [API.md](./API.md)。
@@ -304,10 +308,9 @@ curl "http://localhost:18080/api/v1/envs/history?start_time=2026-07-01T00:00:00Z
 | `CAPACITY_INTERVAL` | `300` | 集群卡数快照采集/对齐粒度（秒），`snapshot_time` 对齐到其整数倍 |
 | `REMOTE_HISTORY_TARGETS` | — | 远程集群代理目标（JSON，key=集群标识，见 `GET /api/v1/envs/history/<cluster>`）；仅 api 模式使用 |
 | `REMOTE_HISTORY_TIMEOUT` | `30` | 远程代理隧道 socket 读写超时（秒） |
+| `REMOTE_K8S_TIMEOUT` | `15` | 远程 K8s API 调用超时（秒）：list pod / 读 api-key Secret |
 | `REMOTE_FANOUT_TIMEOUT` | `75` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
 | `REMOTE_PF_HANDSHAKE_TIMEOUT` | `15` | portforward 隧道握手超时（秒）：WebSocket 握手不受 `_request_timeout` 控制，用看门线程兜底 |
-| `REMOTE_PF_COOLDOWN` | `60` | 握手/调用超时目标的熔断冷却（秒）：窗口内该目标 fail-fast |
-| `REMOTE_PF_MAX_INFLIGHT` | `5` | 每目标在途握手看门线程上限：超限 fail-fast（泄漏封顶） |
 
 ---
 
