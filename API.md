@@ -2,13 +2,14 @@
 
 ## 路由总览
 
-系统提供三类查询路由：两类 **Pod 历史**（`/envs/history`、`/envs/history/atomgit`，单条记录结构一致），一类 **集群卡数快照**（`/clusters/capacity`，记录结构不同，见文末章节）。
+系统提供四类查询路由：两类 **Pod 历史**（`/envs/history`、`/envs/history/atomgit`，单条记录结构一致）、**远程集群 resource-api 代理与聚合**（`/envs/history/<cluster>` 单集群、`/envs/remote-history` 全集群 fan-out）、一类 **集群卡数快照**（`/clusters/capacity`，记录结构不同，见文末章节）、**Pod Event 归档**（`/pod/events`）。
 
 | 路由 | 查询范围 | 分页 | 适用场景 |
 |---|---|---|---|
 | `GET /api/v1/envs/history` | **全部来源**的 Pod（`github-action` / `atomgit-action` / `buildkite` / `unknown`），可选 `?source=` 过滤单一来源 | ❌ 一次性全量返回 | 跨来源统计、NPU 占用汇总、兼容历史调用方 |
 | `GET /api/v1/envs/history/atomgit` | **仅 AtomGit CI**（`source=atomgit-action`）拉起的 Pod | ✅ `limit`/`offset` 分页 | 只关心 AtomGit CI 任务、数据量大需翻页 |
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
+| `GET /api/v1/envs/remote-history` | **远程聚合（fan-out）**：并发查询所有远程集群 `resource-api`，env 追加 `cluster` 字段，单集群失败记入 body `failed_clusters`，全失败 502 | 每集群上限（默认 200，1~1000） | 一次查询跨全部 resource-api 集群 |
 | `GET /api/v1/clusters/capacity` | 各集群加速卡 **总/已用/可用**（含节点级明细） | ❌ | 集群卡数总览与趋势 |
 | `GET /api/v1/pod/events` | **Pod Event 归档**（白名单 Pod 的 OOMKilled / FailedScheduling 等） | ✅ `limit`/`offset` | 排障：为什么排队 / 被杀 / 起不来 |
 | `GET /api/v1/pod/spec` | **Pod spec 快照**（白名单 Pod 首次出现时的脱敏 JSON） | — | 排障：当时 Pod 配置长什么样 |
@@ -77,6 +78,34 @@ start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&cluster=wlcb-001"
 ```
 
 ---
+
+## 远程 history 聚合（fan-out）
+
+查询所有远程集群（`REMOTE_HISTORY_TARGETS`）的 resource-api env 历史并合并返回。
+
+```
+GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_prefix=...][&status=...][&match_mode=created|released|overlap][&limit=50][&offset=0]
+```
+
+- `start_time`/`end_time` 必填，透传各集群；`cluster` 可选（单查一个，须为配置的目标名）
+- 每条 `envs[]` 追加 `cluster` 字段标识来源，按集群名稳定排序
+- 单集群失败跳过，失败原因放在 body 的 `failed_clusters`（`"<集群>:<短错误码>"`，按集群名排序），HTTP 仍 200；
+  **全部目标失败**（零成功且非纯 protected-skip）返回 502，body 同样含 `failed_clusters`；入口并发超过上限返回 503（`fanout busy`）
+- 聚合口径：`count`/`total` 为各集群**总匹配数**之和（上游 count 即总匹配数，非本页条数；`total` 仅在所有成功集群都上报时输出，全 protected-skip 时为 0）；
+  `has_more` 为任一集群为真；`limit`/`offset` 透传给各集群、各集群自自分页——**跨集群统一翻页不可用**（每集群上限，非全局上限）
+- 入口校验：`limit` 1~1000、`offset` ≥ 0、非法参数 400（防上游 422 被吞成集群故障）
+- 目标配置 `access_token` 时：单查须带匹配 token（401 否则）；全量查询时受保护目标计入 `protected-skip` 跳过
+
+```json
+{
+  "count": 430,
+  "total": 430,
+  "has_more": true,
+  "limit": 50, "offset": 0,
+  "envs": [ { "env_id": "...", "name": "env", "status": "released", ..., "cluster": "hk-001" } ],
+  "failed_clusters": ["sz-lab:timeout"]
+}
+```
 
 ## `GET /api/v1/envs/history`
 
@@ -599,7 +628,7 @@ curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history/wlcb?start_tim
 | `502` | 无法连接目标集群（kubeconfig 缺失、找不到 Running 的 resource-api pod、隧道失败等） |
 | 其他 | 上游非 200 时原样透传其状态码 |
 
-**实现说明**：api 模式的 Pod 与目标集群之间通常只有 apiserver 可达，而 apiserver 的 service-proxy 会消耗 `Authorization` 头而无法透传应用层 api-key，故采用 `pods/portforward` 建原始 TCP 隧道后在隧道内自行构造带 `Authorization` 的 HTTP 请求。目标集群需为所持 kubeconfig 对应的 ServiceAccount 授予 `pods/portforward: create`（见 `rbac/wlcb-history-proxy.yaml`）。
+**实现说明**：api 模式的 Pod 与目标集群之间通常只有 apiserver 可达，而 apiserver 的 service-proxy 会消耗 `Authorization` 头而无法透传应用层 api-key，故采用 `pods/portforward` 建原始 TCP 隧道后在隧道内自行构造带 `Authorization` 的 HTTP 请求。目标集群需为所持 kubeconfig 对应的 ServiceAccount 授予 `pods/portforward: create`（见 `rbac/pod-history-remote.yaml`）。
 
 ---
 

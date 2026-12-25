@@ -1,3 +1,5 @@
+# DEPRECATED（2026-12-24）：wlcb 已统一使用 pod-history-remote 身份（rbac/pod-history-remote.yaml），
+# 本文件仅存档参考。新方案上线验证后随旧身份一并清理。
 # pod-history-api 远程 history 代理专用凭证（wlcb 侧 RBAC）
 # subject: ServiceAccount arc-system/pod-history-wlcb-prtest
 # 生成该 SA 的 kubeconfig 后存入 Vault，供 pod-history-api 经 pods/portforward

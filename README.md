@@ -249,11 +249,15 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 把目标集群 **`resource-api`（resource-deploy-core 3.8.1）** 的 `/api/v1/envs/history` 原样代理返回，用于目标集群的 env 历史由 resource-api 管理、本服务未采集的场景（如 `wlcb`）。参数与主路由一致（`start_time`/`end_time` 必填，`match_mode`/`status`/`name_prefix`/`limit`/`offset` 透传），响应保持上游 `count`/`envs`。
 
-工作原理：经目标集群 apiserver 建 `pods/portforward` 原始 TCP 隧道（规避 service-proxy 消耗 `Authorization` 头的问题），在隧道内自行构造带 `Authorization` 的 HTTP 请求；api-key 优先取配置 `api_key`，否则读目标 `arc-system/api-keys` Secret。需为目标集群 kubeconfig 对应身份授予 `pods` get/list、`pods/portforward` get+create、`secrets` get（限 `api-keys`），清单见 `rbac/pod-history-wlcb-prtest.yaml`。详见 [API.md](./API.md)。
+工作原理：经目标集群 apiserver 建 `pods/portforward` 原始 TCP 隧道（规避 service-proxy 消耗 `Authorization` 头的问题），在隧道内自行构造带 `Authorization` 的 HTTP 请求；api-key 优先取配置 `api_key`，否则读目标 `arc-system/api-keys` Secret。需为目标集群 kubeconfig 对应身份授予 `pods` get/list、`pods/portforward` get+create、`secrets` get（限 `api-keys`），清单见 `rbac/pod-history-remote.yaml`。详见 [API.md](./API.md)。
 
 ```bash
 curl "http://localhost:18080/api/v1/envs/history/wlcb?start_time=2026-10-10T00:00:00Z&end_time=2026-10-12T00:00:00Z"
 ```
+
+### `GET /api/v1/envs/remote-history`（全集群聚合）
+
+并发查询全部远程集群并合并返回，每条 env 带 `cluster` 字段；单集群失败跳过并记入 body 的 `failed_clusters`，全部失败返回 502。详见 [API.md](./API.md)。
 
 ### `GET /api/v1/clusters/capacity`
 
@@ -303,9 +307,12 @@ curl "http://localhost:18080/api/v1/envs/history?start_time=2026-07-01T00:00:00Z
 | `RUNNER_SYNC_INTERVAL` | `30` | EphemeralRunner 工作流信息同步间隔（秒） |
 | `CAPACITY_INTERVAL` | `300` | 集群卡数快照采集/对齐粒度（秒），`snapshot_time` 对齐到其整数倍 |
 | `REMOTE_HISTORY_TARGETS` | — | 远程集群代理目标（JSON，key=集群标识，见 `GET /api/v1/envs/history/<cluster>`）；仅 api 模式使用 |
-| `WLCB_KUBECONFIG` | — | `REMOTE_HISTORY_TARGETS` 的简写：自动注册 `wlcb` 目标，值为其 kubeconfig 路径 |
-| `WLCB_API_KEY_CALLER` | `external-history-reader` | `WLCB_KUBECONFIG` 简写注册的 `wlcb` 目标使用的 api-key caller；同 caller 多把 key 时优先最小权限的 `envs:read` key |
 | `REMOTE_HISTORY_TIMEOUT` | `30` | 远程代理隧道 socket 读写超时（秒） |
+| `REMOTE_K8S_TIMEOUT` | `15` | 远程 K8s API 调用超时（秒）：list pod / 读 api-key Secret |
+| `REMOTE_FANOUT_TIMEOUT` | `100` | 远程 history 聚合（fan-out）整体 deadline（秒）：到期未完成的集群记 `fanout-timeout` 并放弃等待 |
+| `REMOTE_PF_HANDSHAKE_TIMEOUT` | `15` | portforward 隧道握手超时（秒）：WebSocket 握手不受 `_request_timeout` 控制，用看门线程兜底 |
+| `REMOTE_PF_MAX_WATCHDOG` | `4` | 每目标 portforward 握手看门线程上限：超限仅该目标 fail-fast（不影响其他集群） |
+| `REMOTE_FANOUT_MAX_CONCURRENCY` | `3` | fan-out 入口并发上限，超限返回 503；共享线程池按 `并发×目标数+2` 配置 |
 
 ---
 
