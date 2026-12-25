@@ -373,9 +373,20 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 | `GET /api/v1/envs/history` | api | ❌（全量返回） | 全部来源 Pod 历史 |
 | `GET /api/v1/envs/history/atomgit` | api | ✅ limit/offset | 仅 AtomGit CI |
 | `GET /api/v1/envs/history/<cluster>` | api | 透传 | 远程集群 history 代理 |
+| `GET /api/v1/envs/remote-history` | api | 每集群透传（默认 200，1~1000） | 全集群远程 history 聚合（fan-out） |
 | `GET /api/v1/clusters/capacity` | api | ❌ | 各集群卡数（不带时间=最新，带时间=区间） |
 | `GET /api/v1/pod/events` | api | ✅ limit/offset | Pod Event 归档（时间窗 + 白名单 Pod） |
 | `GET /api/v1/health` | any | - | 健康检查 |
+
+### 7.1 远程 history 聚合（fan-out）
+
+`GET /api/v1/envs/remote-history` 并发查询 `REMOTE_HISTORY_TARGETS`（JSON，key=集群标识）配置的远程集群 `resource-api` `/api/v1/envs/history` 并合并返回：
+
+- **传输**：与单集群代理相同，经目标 apiserver `pods/portforward` 隧道访问 `arc-system/resource-api`；目标集群统一使用专用 SA `arc-system/pod-history-remote`（`rbac/pod-history-remote.yaml`），kubeconfig 由 Vault 注入，api-key 从目标 `arc-system/api-keys` Secret 按 caller `pod-history-reader` 选取（缓存按 kubeconfig 隔离）
+- **并发与超时**：共享有界线程池 + 入口并发上限 `REMOTE_FANOUT_MAX_CONCURRENCY`（超限 503）；远程 K8s 调用 `REMOTE_K8S_TIMEOUT`、握手 `REMOTE_PF_HANDSHAKE_TIMEOUT`、隧道读写 `REMOTE_HISTORY_TIMEOUT`、整体 deadline `REMOTE_FANOUT_TIMEOUT`；portforward 握手用看门线程兜底，按目标设上限 `REMOTE_PF_MAX_WATCHDOG`（挂死线程占名额，超限仅该目标 fail-fast）
+- **聚合语义**：每条 env 追加 `cluster` 字段并按集群名稳定排序；`count`/`total` 为各集群总匹配数之和（`total` 仅全部成功集群都上报时输出）；`has_more` 任一真；`limit`/`offset` 透传各集群、各集群自自分页（跨集群统一翻页不可用）
+- **失败语义**：单集群失败跳过并记入 body `failed_clusters`（`<集群>:<短码>`，按集群名排序）；零成功且非纯 protected-skip 时返回 502；`access_token` 保护的目标在单查时校验（401）、全量时按 `protected-skip` 跳过；入口校验 `limit` 1~1000、`offset` ≥ 0
+- **部署**：api-server 注入全部目标的 kubeconfig（Vault key `remote<集群>`）；sz-lab 经 OpenVPN sidecar 接入（复用 `szlab-vpn-config`，同 sz-lab collector 模式，需注意服务端并发连接数限制）；目标端点必须从部署集群可达（部分集群走内网地址，详见运维交接文档）
 
 ## 8. 已知限制与待办
 
@@ -389,6 +400,8 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 | - | event_history 只收白名单 Pod 名，白名单外 Event 过期无法补采（不可逆） |
 | - | Event 随 Namespace 删除消失，300s 轮询且 namespace 生命周期 < 5min 时会漏 |
 | - | Event 归档停机超过 `--event-ttl`（默认 1h）会永久丢数（轮询无 RV 回放） |
+| - | remote-history：上游 resource-api 版本不一致（部分集群忽略 `limit`、不返回 `total`），聚合层只能透传参数；跨集群统一翻页不可用 |
+| - | remote-history：失败集群耗时受单目标超时链影响（K8s 15s + 握手 15s + socket 30s），全量请求延迟受最慢目标拖累（整体 deadline 兜底） |
 | - | **容量上线复核义务**：`EVENT_RETENTION_DAYS=30` 只是默认值，上线 24h 后必须用试点库 `pg_total_relation_size('event_history')` × 30 对照 PVC 余量复核；超余量 60% 先降到 14 天，超 85% 扩卷（白名单命中率按集群 0.26%~100%，不能外推） |
 
 ## 9. 新集群接入流程
