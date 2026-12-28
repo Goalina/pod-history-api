@@ -1019,7 +1019,10 @@ _BACKFILL_CREATED_AT_SQL = (
 
 def _backfill_pending_created_at(cur):
     """issue #82 历史回填：旧写入路径下未调度 Pending 行 created_at=''（start_time 为空），
-    用 _pod_created 兜底使其可被时间窗查询。幂等：WHERE created_at='' 命中即空（走 idx_created_at）。"""
+    用 _pod_created 兜底使其可被时间窗查询。幂等：WHERE created_at='' 命中即空。
+    性能依赖 idx_created_at（_ensure_indexes 失败仅告警；索引缺失/无效时每次启动全扫一次，
+    一次性可接受）。滚动更新期间旧版本进程可能把新行写回 ''，新版本 watcher 下个
+    MODIFIED 事件会以非空值覆盖，属瞬态。"""
     cur.execute(_BACKFILL_CREATED_AT_SQL)
 
 def _init_db():

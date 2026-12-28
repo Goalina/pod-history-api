@@ -87,9 +87,12 @@ def test_backfill_pending_created_at_sql():
     NS["_backfill_pending_created_at"](cur)
     assert len(cur.sqls) == 1, cur.sqls
     sql, _params = cur.sqls[0]
-    assert "UPDATE pod_history SET created_at = _pod_created" in sql, sql
-    assert "created_at = ''" in sql, sql
-    assert "_pod_created != ''" in sql, sql
+    # 归一化空白后只断关键子句，避免对整句 SQL 措辞敏感
+    norm = " ".join(sql.split())
+    assert norm.startswith("UPDATE pod_history"), norm
+    assert "created_at = _pod_created" in norm, norm
+    assert "created_at = ''" in norm, norm
+    assert "_pod_created != ''" in norm, norm
 
 
 if __name__ == "__main__":

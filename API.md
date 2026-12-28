@@ -292,7 +292,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 - **类型：** integer
 - **示例：** `9000`
-- **说明：** 容器实际运行的秒数，计算方式：`expires_at - created_at`
+- **说明：** 容器实际运行的秒数，计算方式：`expires_at - created_at`；**从未调度的 Pod**（排队中即被删除，`status=expired`）没有运行段，此时为排队等待时长（`expires_at` − Pod 创建时刻）
 - **条件：** 仅已终止 Pod 且两个字段都存在时才计算，运行中 Pod 为 `0`
 
 ---
@@ -302,7 +302,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **类型：** string
 - **示例：** `"2h30m"`、`"1d5h4m3s"`、`"30s"`、`"0s"`
 - **说明：** 运行时长的可读格式，按天/小时/分钟/秒组合，非零单位才出现
-- **已终止 Pod：** 固定值，等于 `ttl_seconds` 的格式化
+- **已终止 Pod：** 固定值，等于 `ttl_seconds` 的格式化（从未调度即被删的 Pod 为排队时长）
 - **运行中/排队中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同（`provisioning` 的 `duration` 即已排队时长）
 
 ---
