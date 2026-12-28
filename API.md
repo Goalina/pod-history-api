@@ -136,9 +136,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 | 值 | 过滤逻辑 | 适用场景 |
 |---|---|---|
-| `created` | `created_at` 在 `[start_time, end_time]` 内 | 查某个时间段内**启动**的 Pod |
+| `created` | `created_at` 在 `[start_time, end_time]` 内 | 查某个时间段内**启动**的 Pod（含未调度的排队 Pod：无 `startTime` 时 `created_at` 取 Pod 创建时刻） |
 | `released` | `expires_at` 在 `[start_time, end_time]` 内（排除未终止的） | 查某个时间段内**结束**的 Pod |
-| `overlap` | Pod 生命周期与 `[start_time, end_time]` 有交集 | 查某个时间段内**正在运行**的 Pod（包括之前启动的、之后结束的） |
+| `overlap` | Pod 占用区间与 `[start_time, end_time]` 有交集（仅已调度到节点的 Pod；未调度的排队 Pod 不计入） | 查某个时间段内**正在运行**的 Pod（包括之前启动的、之后结束的） |
 
 ---
 
@@ -272,7 +272,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 - **类型：** string（ISO 8601）
 - **示例：** `"2026-07-13T10:00:00+00:00"`
-- **说明：** 容器**开始运行**的时间点，即 Pod 从 Pending 进入 Running 的时刻（`status.startTime`），而非 Pod 对象的创建时间
+- **说明：** 容器**开始运行**的时间点，即 Pod 从 Pending 进入 Running 的时刻（`status.startTime`）；**未调度的 Pending Pod** 没有 `startTime`，此时取 Pod 创建时刻（`metadata.creationTimestamp`）兜底，使排队中的 Pod 可按 `match_mode=created` 查询；进入 Running 后该值更新为 `startTime`
 - **与 `pending_duration` 的关系：** `pending_duration = created_at - Pod创建时间`（`wait_duration` 在联邦记录上被覆盖为总等待，直连记录上与 `pending_duration` 同值）
 - **用途：** `match_mode=created` 依据此字段过滤
 
@@ -303,7 +303,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **示例：** `"2h30m"`、`"1d5h4m3s"`、`"30s"`、`"0s"`
 - **说明：** 运行时长的可读格式，按天/小时/分钟/秒组合，非零单位才出现
 - **已终止 Pod：** 固定值，等于 `ttl_seconds` 的格式化
-- **运行中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同
+- **运行中/排队中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同（`provisioning` 的 `duration` 即已排队时长）
 
 ---
 
