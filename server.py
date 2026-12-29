@@ -603,6 +603,8 @@ _CREATE_TABLE_SQL = """
 _INDEXES = [
     ("idx_status",     "status"),
     ("idx_created_at", "created_at"),
+    # 分页排序稳定键：(created_at, env_id) 复合索引，避免同秒记录翻页乱序与额外排序
+    ("idx_created_at_env", "created_at DESC, env_id DESC"),
     ("idx_expires_at", "expires_at"),
     ("idx_cluster",    "cluster"),
     ("idx_name",       "name"),
@@ -3476,6 +3478,7 @@ def _attach_queue_fields(records: list) -> list:
 
 _HISTORY_DEFAULT_LIMIT = 1000
 _HISTORY_MAX_LIMIT     = 5000
+_HISTORY_MAX_OFFSET    = 100000
 
 
 def _parse_history_pagination(params: dict) -> tuple:
@@ -3498,8 +3501,8 @@ def _parse_history_pagination(params: dict) -> tuple:
             offset = int(params["offset"][0])
         except (ValueError, IndexError):
             raise ValueError("offset 必须为整数")
-        if offset < 0:
-            raise ValueError("offset 不能为负数")
+        if offset < 0 or offset > _HISTORY_MAX_OFFSET:
+            raise ValueError(f"offset 取值范围: 0 ~ {_HISTORY_MAX_OFFSET}")
     return limit, offset
 
 
@@ -3509,15 +3512,13 @@ def query_history(start_time: datetime, end_time: datetime,
                   name_prefix: str = None,
                   cluster_filter: str = None,
                   source_filter: str = None,
-                  limit: int = None,
+                  limit: int = _HISTORY_DEFAULT_LIMIT,
                   offset: int = 0):
-    """查询历史记录。
-
-    - 不分页（limit is None）：返回 list[dict]（仅内部调用；HTTP 路由始终传 limit）。
-    - 分页（limit 给定）：SQL 层 LIMIT/OFFSET，返回 list[dict]。
+    """查询历史记录（强制分页，LIMIT/OFFSET 下推到 SQL；limit 默认 1000）。
 
     不计算 total：COUNT(*) 需回表扫描全部命中行，在 120 万行表上月份区间要
     十几秒，且与 limit 无关，会让 limit=1 和 limit=1000 一样慢。
+    排序键加 env_id 作为 tie-breaker，避免 created_at 同秒记录 OFFSET 翻页乱序。
     """
     if MODE in ("collector", "standalone"):
         try:
@@ -3530,11 +3531,9 @@ def query_history(start_time: datetime, end_time: datetime,
     where, params = _build_where(start_time, end_time, status, match_mode,
                                  name_prefix, cluster_filter, source_filter)
 
-    data_sql = f"SELECT * FROM pod_history WHERE {where} ORDER BY created_at DESC"
-    data_params = list(params)
-    if limit is not None:
-        data_sql += " LIMIT %s OFFSET %s"
-        data_params.extend([limit, offset])
+    data_sql = (f"SELECT * FROM pod_history WHERE {where} "
+                f"ORDER BY created_at DESC, env_id DESC LIMIT %s OFFSET %s")
+    data_params = list(params) + [limit, offset]
 
     conn = _get_conn()
     try:
@@ -4074,6 +4073,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._err(str(e))
 
+            # limit+1 探测是否有下一页（不用 COUNT(*)），实现 has_more
             result = query_history(
                 start_time=start_time,
                 end_time=end_time,
@@ -4082,9 +4082,12 @@ class Handler(BaseHTTPRequestHandler):
                 name_prefix=name_prefix,
                 cluster_filter=cluster_filter,
                 source_filter=source_filter,
-                limit=limit,
+                limit=limit + 1,
                 offset=offset,
             )
+            has_more = len(result) > limit
+            if has_more:
+                result = result[:limit]
 
             clean_envs = [
                 {k: v for k, v in e.items() if not k.startswith("_")}
@@ -4094,6 +4097,7 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(clean_envs),
                 "limit": limit,
                 "offset": offset,
+                "has_more": has_more,
                 "envs": clean_envs,
             })
 

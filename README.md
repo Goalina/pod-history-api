@@ -81,7 +81,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 | `cluster` | string | — | 按集群 ID 过滤 |
 | `source` | string | — | 按来源过滤，如 `source=buildkite`（取值 `github-action` / `atomgit-action` / `buildkite` / `unknown`），不传返回全部来源 |
 | `limit` | integer | `1000` | 每页返回条数，范围 `1 ~ 5000`，越界返回 400（强制分页，防大窗口全量拉取 OOM） |
-| `offset` | integer | `0` | 跳过的记录数，不能为负（第 N 页 offset = (N-1) × limit） |
+| `offset` | integer | `0` | 跳过的记录数，取值 `0 ~ 100000`（第 N 页 offset = (N-1) × limit），越界返回 400 |
 
 **`match_mode` 说明：**
 
@@ -98,6 +98,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
   "count": 3,
   "limit": 1000,
   "offset": 0,
+  "has_more": false,
   "envs": [
     {
       "env_id": "08610abf-4ec8-4631-87c-731cfe6b0669",
@@ -157,10 +158,11 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `count` | integer | 本页返回的记录条数（非总匹配数；不返回 `total`，`count < limit` 即最后一页） |
+| `count` | integer | 本页返回的记录条数（非总匹配数；不返回 `total`，翻页看 `has_more`） |
 | `limit` | integer | 本次生效的每页条数（默认 1000，上限 5000） |
-| `offset` | integer | 本次生效的偏移量 |
-| `envs` | array | Pod 历史记录列表，按 `created_at` 降序（最新在前） |
+| `offset` | integer | 本次生效的偏移量（上限 100000） |
+| `has_more` | boolean | 是否还有下一页（多取 1 条判断，无 `COUNT(*)`） |
+| `envs` | array | Pod 历史记录列表，按 `created_at DESC, env_id DESC` 稳定排序（最新在前） |
 
 ##### `envs` 记录字段
 
@@ -250,7 +252,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 ### `GET /api/v1/envs/history/atomgit`
 
-仅返回 AtomGit CI（`source=atomgit-action`）拉起的 Pod，过滤与分页参数（`limit` 默认 1000、范围 1~5000 / `offset`）与主路由一致，响应同样为 `count` / `limit` / `offset` / `envs`（不返回 `total`，以避免每次请求回表 COUNT 导致大区间变慢）。详见 [API.md](./API.md)。
+仅返回 AtomGit CI（`source=atomgit-action`）拉起的 Pod，过滤与分页参数（`limit` 默认 1000、范围 1~5000 / `offset` 0~100000）与主路由一致，响应同样为 `count` / `limit` / `offset` / `has_more` / `envs`（不返回 `total`，以避免每次请求回表 COUNT 导致大区间变慢）。详见 [API.md](./API.md)。
 
 ### `GET /api/v1/envs/history/<cluster>`（远程集群代理）
 

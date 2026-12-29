@@ -373,7 +373,7 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 
 | 路由 | 模式 | 分页 | 用途 |
 |------|------|------|------|
-| `GET /api/v1/envs/history` | api | ✅ limit/offset（默认 1000，1~5000） | 全部来源 Pod 历史 |
+| `GET /api/v1/envs/history` | api | ✅ limit/offset（默认 1000，1~5000；offset 0~100000） | 全部来源 Pod 历史 |
 | `GET /api/v1/envs/history/atomgit` | api | ✅ limit/offset | 仅 AtomGit CI |
 | `GET /api/v1/envs/history/<cluster>` | api | 透传 | 远程集群 history 代理 |
 | `GET /api/v1/envs/remote-history` | api | 每集群透传（默认 200，1~1000） | 全集群远程 history 聚合（fan-out） |
