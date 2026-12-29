@@ -603,6 +603,8 @@ _CREATE_TABLE_SQL = """
 _INDEXES = [
     ("idx_status",     "status"),
     ("idx_created_at", "created_at"),
+    # 分页排序稳定键：(created_at, env_id) 复合索引，避免同秒记录翻页乱序与额外排序
+    ("idx_created_at_env", "created_at DESC, env_id DESC"),
     ("idx_expires_at", "expires_at"),
     ("idx_cluster",    "cluster"),
     ("idx_name",       "name"),
@@ -3474,21 +3476,49 @@ def _attach_queue_fields(records: list) -> list:
         return records
 
 
+_HISTORY_DEFAULT_LIMIT = 1000
+_HISTORY_MAX_LIMIT     = 5000
+_HISTORY_MAX_OFFSET    = 100000
+
+
+def _parse_history_pagination(params: dict) -> tuple:
+    """解析 /api/v1/envs/history 与 /atomgit 共用的 limit/offset（issue #10）。
+
+    主路由也强制分页：默认每页 1000、上限 5000，避免大时间窗全量拉取打爆
+    API server 内存（2Gi limit 下 15 万行即可 OOM）。不返回 total（COUNT(*)
+    需回表扫描全部命中行）。非法值抛 ValueError，由路由层转 400。
+    """
+    limit, offset = _HISTORY_DEFAULT_LIMIT, 0
+    if params.get("limit"):
+        try:
+            limit = int(params["limit"][0])
+        except (ValueError, IndexError):
+            raise ValueError("limit 必须为整数")
+        if limit < 1 or limit > _HISTORY_MAX_LIMIT:
+            raise ValueError(f"limit 取值范围: 1 ~ {_HISTORY_MAX_LIMIT}")
+    if params.get("offset"):
+        try:
+            offset = int(params["offset"][0])
+        except (ValueError, IndexError):
+            raise ValueError("offset 必须为整数")
+        if offset < 0 or offset > _HISTORY_MAX_OFFSET:
+            raise ValueError(f"offset 取值范围: 0 ~ {_HISTORY_MAX_OFFSET}")
+    return limit, offset
+
+
 def query_history(start_time: datetime, end_time: datetime,
                   status=None,
                   match_mode: str = "created",
                   name_prefix: str = None,
                   cluster_filter: str = None,
                   source_filter: str = None,
-                  limit: int = None,
+                  limit: int = _HISTORY_DEFAULT_LIMIT,
                   offset: int = 0):
-    """查询历史记录。
-
-    - 不分页（limit is None）：返回 list[dict]，兼容主路由原有行为。
-    - 分页（limit 给定）：SQL 层 LIMIT/OFFSET，返回 list[dict]。
+    """查询历史记录（强制分页，LIMIT/OFFSET 下推到 SQL；limit 默认 1000）。
 
     不计算 total：COUNT(*) 需回表扫描全部命中行，在 120 万行表上月份区间要
     十几秒，且与 limit 无关，会让 limit=1 和 limit=1000 一样慢。
+    排序键加 env_id 作为 tie-breaker，避免 created_at 同秒记录 OFFSET 翻页乱序。
     """
     if MODE in ("collector", "standalone"):
         try:
@@ -3501,11 +3531,9 @@ def query_history(start_time: datetime, end_time: datetime,
     where, params = _build_where(start_time, end_time, status, match_mode,
                                  name_prefix, cluster_filter, source_filter)
 
-    data_sql = f"SELECT * FROM pod_history WHERE {where} ORDER BY created_at DESC"
-    data_params = list(params)
-    if limit is not None:
-        data_sql += " LIMIT %s OFFSET %s"
-        data_params.extend([limit, offset])
+    data_sql = (f"SELECT * FROM pod_history WHERE {where} "
+                f"ORDER BY created_at DESC, env_id DESC LIMIT %s OFFSET %s")
+    data_params = list(params) + [limit, offset]
 
     conn = _get_conn()
     try:
@@ -4038,25 +4066,14 @@ class Handler(BaseHTTPRequestHandler):
             # 主路由支持可选 ?source= 过滤（如 source=buildkite），不传则返回全部来源（行为不变）
             source_filter = "atomgit-action" if is_atomgit else params.get("source", [None])[0]
 
-            # 仅 /atomgit 路由支持分页；主路由保持原有全量返回行为不变
-            limit = offset = None
-            if is_atomgit:
-                limit, offset = 1000, 0
-                if params.get("limit"):
-                    try:
-                        limit = int(params["limit"][0])
-                    except ValueError:
-                        return self._err("limit 必须为整数")
-                    if limit < 1 or limit > 5000:
-                        return self._err("limit 取值范围: 1 ~ 5000")
-                if params.get("offset"):
-                    try:
-                        offset = int(params["offset"][0])
-                    except ValueError:
-                        return self._err("offset 必须为整数")
-                    if offset < 0:
-                        return self._err("offset 不能为负数")
+            # 主路由与 /atomgit 均强制分页（默认 1000、上限 5000），防止大窗口
+            # 全量拉取打爆内存（issue #10：2 天窗口 15 万行 / 7 天 35 万行会 OOM）
+            try:
+                limit, offset = _parse_history_pagination(params)
+            except ValueError as e:
+                return self._err(str(e))
 
+            # limit+1 探测是否有下一页（不用 COUNT(*)），实现 has_more
             result = query_history(
                 start_time=start_time,
                 end_time=end_time,
@@ -4065,27 +4082,24 @@ class Handler(BaseHTTPRequestHandler):
                 name_prefix=name_prefix,
                 cluster_filter=cluster_filter,
                 source_filter=source_filter,
-                limit=limit,
+                limit=limit + 1,
                 offset=offset,
             )
-
-            if is_atomgit:
-                clean_envs = [
-                    {k: v for k, v in e.items() if not k.startswith("_")}
-                    for e in result
-                ]
-                return self._ok({
-                    "count": len(clean_envs),
-                    "limit": limit,
-                    "offset": offset,
-                    "envs": clean_envs,
-                })
+            has_more = len(result) > limit
+            if has_more:
+                result = result[:limit]
 
             clean_envs = [
                 {k: v for k, v in e.items() if not k.startswith("_")}
                 for e in result
             ]
-            return self._ok({"count": len(clean_envs), "envs": clean_envs})
+            return self._ok({
+                "count": len(clean_envs),
+                "limit": limit,
+                "offset": offset,
+                "has_more": has_more,
+                "envs": clean_envs,
+            })
 
         self._err("not found", 404)
 

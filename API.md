@@ -6,7 +6,7 @@
 
 | 路由 | 查询范围 | 分页 | 适用场景 |
 |---|---|---|---|
-| `GET /api/v1/envs/history` | **全部来源**的 Pod（`github-action` / `atomgit-action` / `buildkite` / `unknown`），可选 `?source=` 过滤单一来源 | ❌ 一次性全量返回 | 跨来源统计、NPU 占用汇总、兼容历史调用方 |
+| `GET /api/v1/envs/history` | **全部来源**的 Pod（`github-action` / `atomgit-action` / `buildkite` / `unknown`），可选 `?source=` 过滤单一来源 | ✅ `limit`/`offset`（默认 1000，1~5000） | 跨来源统计、NPU 占用汇总 |
 | `GET /api/v1/envs/history/atomgit` | **仅 AtomGit CI**（`source=atomgit-action`）拉起的 Pod | ✅ `limit`/`offset` 分页 | 只关心 AtomGit CI 任务、数据量大需翻页 |
 | `GET /api/v1/envs/history/<cluster>` | **远程代理**：目标集群 `resource-api` 的 env 历史（如 `wlcb`） | 由上游决定（透传 `limit`/`offset`） | 查询由 resource-api 管理、本服务未采集的集群历史 |
 | `GET /api/v1/envs/remote-history` | **远程聚合（fan-out）**：并发查询所有远程集群 `resource-api`，env 追加 `cluster` 字段，单集群失败记入 body `failed_clusters`，全失败 502 | 每集群上限（默认 200，1~1000） | 一次查询跨全部 resource-api 集群 |
@@ -15,54 +15,61 @@
 | `GET /api/v1/pod/spec` | **Pod spec 快照**（白名单 Pod 首次出现时的脱敏 JSON） | — | 排障：当时 Pod 配置长什么样 |
 | `GET /api/v1/health` | 健康检查 | — | 探活 |
 
-两个路由共享同一套过滤参数（`start_time` / `end_time` / `match_mode` / `status` / `name_prefix` / `cluster`），下方「请求参数」章节通用。差异仅两点：
-
-1. `source` 过滤：主路由支持可选 `?source=`（如 `source=buildkite`），不传则返回全部来源；`/atomgit` 在过滤条件上**额外固定** `source = atomgit-action`，调用方无需也无法传 `source`。
-2. `/atomgit` **支持分页**且响应多出 `limit` / `offset` 两个字段；主路由不分页、响应只有 `count` / `envs`。
+两个路由共享同一套过滤参数（`start_time` / `end_time` / `match_mode` / `status` / `name_prefix` / `cluster`）与分页参数（`limit` / `offset`），下方「请求参数」「分页参数」章节通用。唯一差异是 `source` 过滤：主路由支持可选 `?source=`（如 `source=buildkite`），不传则返回全部来源；`/atomgit` 在过滤条件上**额外固定** `source = atomgit-action`，调用方无需也无法传 `source`。
 
 ### 两个路由的输入输出对照
 
 | | `GET /api/v1/envs/history` | `GET /api/v1/envs/history/atomgit` |
 |---|---|---|
 | **必填输入** | `start_time`、`end_time` | 同左 |
-| **可选输入** | `match_mode`、`status`、`name_prefix`、`cluster`、`source` | 同左（但 `source` 固定为 `atomgit-action`），外加 `limit`、`offset` |
+| **可选输入** | `match_mode`、`status`、`name_prefix`、`cluster`、`source`、`limit`、`offset` | 同左（但 `source` 固定为 `atomgit-action`） |
 | **返回范围** | 全部来源 | 仅 `atomgit-action` |
-| **是否分页** | 否，返回时间窗口内全部记录 | 是，默认每页 1000 条 |
-| **输出顶层字段** | `count`、`envs` | `count`、`limit`、`offset`、`envs` |
+| **是否分页** | 是，默认每页 1000 条（上限 5000） | 是，默认每页 1000 条（上限 5000） |
+| **输出顶层字段** | `count`、`limit`、`offset`、`has_more`、`envs` | `count`、`limit`、`offset`、`has_more`、`envs` |
 | **单条记录结构** | 完全一致（含 `source` 字段） | 完全一致 |
 
-### `/atomgit` 分页参数
+### 分页参数（主路由与 `/atomgit` 通用）
+
+主路由与 `/atomgit` **均强制分页**：SQL 层下推 `LIMIT/OFFSET`，避免大时间窗口全量拉取把 API server 内存打爆（实测 2 天窗口约 15 万行即可触发 2Gi OOM，issue #10）。
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `limit` | integer | `1000` | 每页返回条数，取值范围 `1 ~ 5000`，越界返回 400 |
-| `offset` | integer | `0` | 跳过的记录数，不能为负，用于翻页（第 N 页 offset = (N-1) × limit） |
+| `offset` | integer | `0` | 跳过的记录数，取值范围 `0 ~ 100000`（第 N 页 offset = (N-1) × limit），越界返回 400 |
 
-分页响应在 `count` / `envs` 基础上新增：
+响应在 `count` / `envs` 基础上包含：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `limit` | integer | 本次生效的每页条数 |
 | `offset` | integer | 本次生效的偏移量 |
+| `has_more` | boolean | 是否还有下一页（服务端多取 1 条判断，不执行 `COUNT(*)`） |
 
 ```json
 {
   "count": 1000,
   "limit": 1000,
   "offset": 0,
-  "envs": [ /* ... 单条结构与主路由一致 ... */ ]
+  "has_more": true,
+  "envs": [ /* ... 单条结构见下方字段说明 ... */ ]
 }
 ```
 
+> `count` 为**本页**返回条数（非总匹配数）；排序为 `created_at DESC, env_id DESC`（`env_id` 为唯一 tie-breaker，保证同秒记录翻页不重不漏）。
 > 不返回 `total`：计算总数需要回表扫描全部命中行，在百万行表上月份区间要十几秒，且与 `limit` 无关（会导致取 1 条和取 1000 条一样慢）。
-> 翻页判断：当本页 `count < limit` 时说明已到最后一页。
+> 翻页判断：`has_more=true` 表示还有下一页（等价于本页 `count == limit`）；`has_more=false` 即最后一页。
+> **兼容性提示**：主路由此前不分页、返回窗口内全部记录；现未传 `limit` 时最多返回 1000 条（响应带 `has_more` 标识，不再静默截断），需要更多请按 `offset` 翻页或缩小时间窗/加过滤条件。
 
 ### 快速用法示例
 
 ```bash
-# 主路由：查某时间段全部来源的 Pod（一次性返回，注意大窗口数据量）
+# 主路由：查某时间段全部来源的 Pod（默认每页 1000 条，翻页用 offset）
 curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history?\
 start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z"
+
+# 主路由：翻页，每页 100 条取第 3 页（offset = 2 × 100）
+curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history?\
+start_time=2026-09-20T00:00:00Z&end_time=2026-09-20T23:59:59Z&limit=100&offset=200"
 
 # atomgit 路由：查 AtomGit CI 的 Pod，第 1 页（默认每页 1000）
 curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history/atomgit?\
@@ -131,6 +138,8 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 | `name_prefix` | string | — | `my-job-` | 按 Pod 名称前缀过滤 |
 | `cluster` | string | — | `gy006` | 按集群 ID 过滤 |
 | `source` | string | — | `buildkite` | 按来源过滤（`github-action` / `atomgit-action` / `buildkite` / `unknown`），不传返回全部来源 |
+| `limit` | integer | `1000` | 每页返回条数，取值范围 `1 ~ 5000`，越界返回 400 |
+| `offset` | integer | `0` | 跳过的记录数，取值 `0 ~ 100000`（第 N 页 offset = (N-1) × limit），越界返回 400 |
 
 **`match_mode` 取值**
 
@@ -147,6 +156,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 ```json
 {
   "count": 1,
+  "limit": 1000,
+  "offset": 0,
+  "has_more": false,
   "envs": [
     {
       "env_id": "08610abf-4ec8-4631-87c-731cfe6b0669",
@@ -209,7 +221,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 | 状态码 | 触发条件 |
 |---|---|
-| `400` | 缺少 `start_time` 或 `end_time` / 时间格式非法 / `start_time > end_time` / `match_mode` 取值非法 |
+| `400` | 缺少 `start_time` 或 `end_time` / 时间格式非法 / `start_time > end_time` / `match_mode` 取值非法 / `limit` 非整数或超出 `1 ~ 5000` / `offset` 非整数或超出 `0 ~ 100000` |
 | `404` | 请求路径不匹配 |
 
 ---
@@ -220,8 +232,11 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `count` | integer | 本次返回的记录条数 |
-| `envs` | array | 记录列表，按 `created_at` 降序（最新在前） |
+| `count` | integer | 本页返回的记录条数（非总匹配数） |
+| `limit` | integer | 本次生效的每页条数（默认 1000，上限 5000） |
+| `offset` | integer | 本次生效的偏移量（上限 100000） |
+| `has_more` | boolean | 是否还有下一页 |
+| `envs` | array | 记录列表，按 `created_at DESC, env_id DESC` 稳定排序（最新在前） |
 
 ---
 
@@ -584,12 +599,12 @@ curl "https://pod-history-api.test.osinfra.cn/api/v1/envs/history?\
 start_time=2026-08-01T00:00:00Z&end_time=2026-08-27T23:59:59Z&name_prefix=my-job-"
 ```
 
-**AtomGit 路由分页遍历**（本页不足 `limit` 即为最后一页）：
+**分页遍历**（主路由与 `/atomgit` 通用；本页不足 `limit` 即为最后一页）：
 
 ```python
 import requests
 
-BASE = "https://pod-history-api.test.osinfra.cn/api/v1/envs/history/atomgit"
+BASE = "https://pod-history-api.test.osinfra.cn/api/v1/envs/history"  # 或 /envs/history/atomgit
 params = {
     "start_time": "2026-09-20T00:00:00Z",
     "end_time":   "2026-09-20T23:59:59Z",
@@ -600,9 +615,9 @@ all_envs = []
 while True:
     r = requests.get(BASE, params=params).json()
     all_envs.extend(r["envs"])
-    if r["count"] < r["limit"]:   # 本页不足一页，翻完
+    if not r["has_more"]:         # 没有下一页，翻完（也可用 count < limit 判断）
         break
-    params["offset"] += params["limit"]
+    params["offset"] += r["limit"]
 
 print(f"共 {len(all_envs)} 条 AtomGit CI 记录")
 ```
