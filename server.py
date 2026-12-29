@@ -1012,6 +1012,19 @@ def _pod_spec_schema_ready(cur) -> bool:
     )
     return cur.fetchone()[0] == len(_POD_SPEC_REQUIRED_COLUMNS)
 
+_BACKFILL_CREATED_AT_SQL = (
+    "UPDATE pod_history SET created_at = _pod_created "
+    "WHERE created_at = '' AND _pod_created IS NOT NULL AND _pod_created != ''"
+)
+
+def _backfill_pending_created_at(cur):
+    """issue #82 历史回填：旧写入路径下未调度 Pending 行 created_at=''（start_time 为空），
+    用 _pod_created 兜底使其可被时间窗查询。幂等：WHERE created_at='' 命中即空。
+    性能依赖 idx_created_at（_ensure_indexes 失败仅告警；索引缺失/无效时每次启动全扫一次，
+    一次性可接受）。滚动更新期间旧版本进程可能把新行写回 ''，新版本 watcher 下个
+    MODIFIED 事件会以非空值覆盖，属瞬态。"""
+    cur.execute(_BACKFILL_CREATED_AT_SQL)
+
 def _init_db():
     global _pool
     if not DATABASE_URL:
@@ -1078,6 +1091,9 @@ def _init_db():
                 with mig.cursor() as cur:
                     if not (_event_schema_ready(cur) and _pod_spec_schema_ready(cur)):
                         raise RuntimeError("event_history / pod_spec_snapshot 建表后仍不完整")
+                # issue #82：回填历史 created_at='' 的 pending-only 行（幂等，迁移锁内单副本执行）
+                with mig.cursor() as bf_cur:
+                    _backfill_pending_created_at(bf_cur)
             finally:
                 with mig.cursor() as unlock:
                     unlock.execute("SELECT pg_advisory_unlock(%s)", (_MIGRATION_LOCK_KEY,))
@@ -1423,7 +1439,10 @@ def _extract_record(pod) -> dict | None:
                 end_time = cs.state.terminated.finished_at
                 break
 
-    created_at = start_time  # None for Pending pods; creation_ts is NOT used as fallback
+    # 未调度（Pending）Pod 无 status.start_time：兜底 Pod 创建时刻，否则 created_at=''
+    # 会被三种 match_mode 的时间窗全部过滤掉，排队中的 Pod 不可查（issue #82）；
+    # 进入 Running 后由 watcher MODIFIED 分支重写为 start_time
+    created_at = start_time or creation_ts
     expires_at = (end_time or now_utc()) if is_terminal else None
 
     ttl_seconds = 0
@@ -1961,7 +1980,7 @@ def _cleanup_old_history():
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM pod_history WHERE created_at < %s",
+                "DELETE FROM pod_history WHERE created_at < %s AND created_at != ''",
                 (cutoff.isoformat(),),
             )
             deleted = cur.rowcount
@@ -3253,7 +3272,10 @@ def _build_where(start_time: datetime, end_time: datetime,
         conditions.append("expires_at IS NOT NULL")
         conditions.append("expires_at != ''")
     elif match_mode == "overlap":
-        # Exclude pods that never left Pending (created_at is empty when start_time was None)
+        # 占用区间从调度落节点开始：排除从未调度到节点的 Pod（_node 为空，issue #82
+        # 后 pending 行 created_at 非空，不能再用 created_at != '' 表达未调度）；
+        # 历史遗留 created_at='' 行也排除（'' 小于一切时间戳，会误过 <= end 判断）
+        conditions.append("COALESCE(_node, '') != ''")
         conditions.append("created_at != ''")
         conditions.append("created_at <= %s")
         params.append(end_time.isoformat())
@@ -3361,7 +3383,12 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
         if r and p:
             rec["fed_propagation_duration"] = format_duration(
                 max(0, int((p - r).total_seconds())))
-        # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）
+        # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）。
+        # wait_duration 仅在已开始运行（creation_ts 与 start_time 都有）时非空，
+        # 用它作守卫：未调度/从未启动的记录 created_at 为 Pod 创建时刻兜底，
+        # 不能拿它当「容器开始运行」算总排队，否则会写错 wait_duration。
+        if not rec.get("wait_duration"):
+            continue
         s = parse_iso(rec.get("created_at") or "")
         if q and s:
             total = format_duration(max(0, int((s - q).total_seconds())))

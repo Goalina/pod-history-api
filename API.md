@@ -136,9 +136,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 | 值 | 过滤逻辑 | 适用场景 |
 |---|---|---|
-| `created` | `created_at` 在 `[start_time, end_time]` 内 | 查某个时间段内**启动**的 Pod |
+| `created` | `created_at` 在 `[start_time, end_time]` 内 | 查某个时间段内**启动**的 Pod（含未调度的排队 Pod：无 `startTime` 时 `created_at` 取 Pod 创建时刻） |
 | `released` | `expires_at` 在 `[start_time, end_time]` 内（排除未终止的） | 查某个时间段内**结束**的 Pod |
-| `overlap` | Pod 生命周期与 `[start_time, end_time]` 有交集 | 查某个时间段内**正在运行**的 Pod（包括之前启动的、之后结束的） |
+| `overlap` | Pod 占用区间与 `[start_time, end_time]` 有交集（仅**已绑定节点**的 Pod；未调度的排队 Pod 不计入；极短窗口内已绑定节点但 kubelet 尚未 admit 的 Pod 可能按 Pod 创建时刻计入） | 查某个时间段内**正在运行**的 Pod（包括之前启动的、之后结束的） |
 
 ---
 
@@ -272,8 +272,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 - **类型：** string（ISO 8601）
 - **示例：** `"2026-07-13T10:00:00+00:00"`
-- **说明：** 容器**开始运行**的时间点，即 Pod 从 Pending 进入 Running 的时刻（`status.startTime`），而非 Pod 对象的创建时间
-- **与 `pending_duration` 的关系：** `pending_duration = created_at - Pod创建时间`（`wait_duration` 在联邦记录上被覆盖为总等待，直连记录上与 `pending_duration` 同值）
+- **说明：** 容器**开始运行**的时间点，即 Pod 从 Pending 进入 Running 的时刻（`status.startTime`）；**未调度的 Pending Pod** 没有 `startTime`，此时取 Pod 创建时刻（`metadata.creationTimestamp`）兜底，使排队中的 Pod 可按 `match_mode=created` 查询；进入 Running 后该值更新为 `startTime`
+- **时间桶漂移：** 同一 Pod 在 Pending 期间按 Pod 创建时刻参与 `match_mode=created` 过滤，进入 Running 后改写为 `startTime`，可能从一个时间桶跳到另一个时间桶；按小时聚合或增量游标拉取的消费方需知悉（同一 Pod 可能重复出现或从窗口消失）
+- **与 `pending_duration` 的关系：** `pending_duration = created_at - Pod创建时间`（`wait_duration` 在联邦记录上被覆盖为总等待，直连记录上与 `pending_duration` 同值；未调度记录该字段为 `""`）
 - **用途：** `match_mode=created` 依据此字段过滤
 
 ---
@@ -292,8 +293,9 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 
 - **类型：** integer
 - **示例：** `9000`
-- **说明：** 容器实际运行的秒数，计算方式：`expires_at - created_at`
+- **说明：** 容器实际运行的秒数，计算方式：`expires_at - created_at`；**从未调度的 Pod**（排队中即被删除，`status=expired`）没有运行段，此时为排队等待时长（`expires_at` − Pod 创建时刻）
 - **条件：** 仅已终止 Pod 且两个字段都存在时才计算，运行中 Pod 为 `0`
+- **存量数据：** 上述未调度即删的排队时长语义仅对新采集记录保证；历史回填只补 `created_at`，存量此类 `expired` 行可能为 `ttl_seconds=0` / `duration=""`（不回填）
 
 ---
 
@@ -302,8 +304,8 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **类型：** string
 - **示例：** `"2h30m"`、`"1d5h4m3s"`、`"30s"`、`"0s"`
 - **说明：** 运行时长的可读格式，按天/小时/分钟/秒组合，非零单位才出现
-- **已终止 Pod：** 固定值，等于 `ttl_seconds` 的格式化
-- **运行中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同
+- **已终止 Pod：** 一般等于 `ttl_seconds` 的格式化（从未调度即被删的 Pod 为排队时长；存量历史行见 `ttl_seconds` 说明）；**从未启动的终态记录**（如 failed-before-start，`status=rejected`、无 `startTime`）`ttl_seconds=0`，`duration` 为 Pod 创建到终止的时长，二者不等
+- **运行中/排队中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同（`provisioning` 的 `duration` 即已排队时长）
 
 ---
 
@@ -313,6 +315,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **示例：** `"5s"`、`"2m10s"`、`"0s"`
 - **说明：** 任务**开始等到容器开始运行**的等待时长。直连提交（不经联邦）= Pending 阶段耗时（同 `pending_duration`）；联邦提交 = 总等待（hold + Work 传播 + Pending，同 `fed_total_queue_duration`）。用于"任务等了多久才跑起来"的统计
 - **计算：** 直连：`status.startTime - metadata.creationTimestamp`；联邦：`status.startTime - fed_queue_since`
+- **未调度记录：** 无 `status.startTime` 时为 `""`；已排队时长看 `duration`
 - **联邦记录值覆盖：** 命中 ResourceBinding 且已开始运行的记录，此字段值同
   `fed_total_queue_duration`，下游按 `wait_duration` 统计"等待多久跑起来"时
   自动覆盖此前看不见的联邦排队段。覆盖发生在查询输出层，纯 Pending 原值见
@@ -331,6 +334,8 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
   `wait_duration` 的原语义整体迁移至此
 - **计算：** `status.startTime - metadata.creationTimestamp`（即未覆盖前的
   `wait_duration`）
+- **未调度记录：** 未调度的排队记录（无 `status.startTime`）该字段为 `""`，
+  此时 `created_at` 为 Pod 创建时刻兜底；已排队时长看 `duration`
 - **用途：** 集群调度 / Pending 性能分析一律读此字段；联邦记录的
   `wait_duration` 已被总等待覆盖，勿再用于该场景
 
