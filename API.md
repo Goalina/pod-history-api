@@ -304,7 +304,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **类型：** string
 - **示例：** `"2h30m"`、`"1d5h4m3s"`、`"30s"`、`"0s"`
 - **说明：** 运行时长的可读格式，按天/小时/分钟/秒组合，非零单位才出现
-- **已终止 Pod：** 固定值，等于 `ttl_seconds` 的格式化（从未调度即被删的 Pod 为排队时长；存量历史行见 `ttl_seconds` 说明）
+- **已终止 Pod：** 一般等于 `ttl_seconds` 的格式化（从未调度即被删的 Pod 为排队时长；存量历史行见 `ttl_seconds` 说明）；**从未启动的终态记录**（如 failed-before-start，`status=rejected`、无 `startTime`）`ttl_seconds=0`，`duration` 为 Pod 创建到终止的时长，二者不等
 - **运行中/排队中 Pod：** 由 API **实时计算** `当前时间 - created_at`，每次查询结果可能不同（`provisioning` 的 `duration` 即已排队时长）
 
 ---
@@ -315,6 +315,7 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
 - **示例：** `"5s"`、`"2m10s"`、`"0s"`
 - **说明：** 任务**开始等到容器开始运行**的等待时长。直连提交（不经联邦）= Pending 阶段耗时（同 `pending_duration`）；联邦提交 = 总等待（hold + Work 传播 + Pending，同 `fed_total_queue_duration`）。用于"任务等了多久才跑起来"的统计
 - **计算：** 直连：`status.startTime - metadata.creationTimestamp`；联邦：`status.startTime - fed_queue_since`
+- **未调度记录：** 无 `status.startTime` 时为 `""`；已排队时长看 `duration`
 - **联邦记录值覆盖：** 命中 ResourceBinding 且已开始运行的记录，此字段值同
   `fed_total_queue_duration`，下游按 `wait_duration` 统计"等待多久跑起来"时
   自动覆盖此前看不见的联邦排队段。覆盖发生在查询输出层，纯 Pending 原值见

@@ -6,7 +6,7 @@
 
 pod-history-api 是一个多集群 K8s Pod 历史记录服务，对外提供符合 resource-deploy-core 3.8.1 规范的查询接口。核心能力：
 
-- **Pod 生命周期历史**：watch 各集群 Pod 事件（ADDED/MODIFIED/DELETED），记录从容器启动到终止的完整生命周期
+- **Pod 生命周期历史**：watch 各集群 Pod 事件（ADDED/MODIFIED/DELETED），记录从 Pod 创建（含排队 Pending）到终止的完整生命周期
 - **集群卡数快照**：每 5 分钟采集各集群加速卡（NPU/GPU）的总数、已用数、可用数
 - **CI 工作流富化**：从 EphemeralRunner（GitHub Actions）/ AtomGit 注解 / Buildkite 注解中提取工作流信息，写入 Pod 记录
 - **arc-fed 联邦排队时间线**：采集 Karmada CP 面 ResourceBinding 的排队/释放时间戳（`binding_history` 表），与 Pod 记录 join，输出资源不足被锁（held）→ 分配到集群 的完整排队时间轴（`fed_*` 字段）
@@ -95,7 +95,7 @@ collector Pod ──watch──→ 目标集群 K8s API
 ```sql
 UPDATE pod_history SET extend_env_comments = %s
 WHERE name = %s
-  AND (created_at = '' OR created_at >= %s)  -- runner 创建时间-1h
+  AND (created_at = '' OR created_at >= %s)  -- 历史空串或 runner 创建时间-1h（Pending 现为 creationTimestamp）
   AND COALESCE(extend_env_comments, '{}') IS DISTINCT FROM %s
 ```
 
@@ -155,12 +155,15 @@ extend_env_comments = CASE WHEN EXCLUDED.extend_env_comments IN ('', '{}')
 |----|------|
 | env_id | Pod UID（主键），Karmada 分发后 CP/成员集群 UID 不同 |
 | name / cluster / status | Pod 名称 / 集群 ID / 生命周期状态 |
-| created_at / expires_at | 容器启动/终止时间（ISO 8601 UTC） |
-| ttl_seconds / duration / wait_duration | 运行时长 / 调度等待 |
+| created_at | 容器启动时间（`status.startTime`，ISO 8601 UTC）；未调度 Pending 无 `startTime` 时取 Pod 创建时刻兜底，进入 Running 后重写为 `startTime`（issue #82） |
+| expires_at | 容器终止时间（ISO 8601 UTC），仅终态有值 |
+| ttl_seconds / duration / wait_duration | 运行时长（未调度即删的 `expired` 为排队时长；从未启动终态 `ttl_seconds=0` 而 `duration` 为创建到终止时长）/ 调度等待（未调度记录为 `""`）；查询层另输出 `pending_duration` 与 `fed_*` 联邦排队字段（口径见 API.md） |
 | groups / resource_summary / npu_list | 分组 / 资源规格 / NPU 物理卡号 |
 | extend_env_comments | CI 工作流信息（GitHub Actions / AtomGit / Buildkite） |
 | source | 来源（github-action / atomgit-action / buildkite / unknown） |
 | node_ip / _namespace / _node / _image / _exit_code | 内部字段（API 输出时过滤） |
+
+**保留与回填（issue #82）：** 启动迁移在迁移锁内幂等回填存量 `created_at=''` 且 `_pod_created` 非空的行；清理删除条件为 `created_at < cutoff AND created_at != ''`（空串行留给回填，避免滚动升级窗口旧副本写入的空串行被误删）。`_pod_created` 也为空的老行不回填、不清理。
 
 ### 5.2 cluster_card_snapshot（集群卡数快照）
 

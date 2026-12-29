@@ -12,7 +12,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 **采集规则：**
 
-- Pod 进入 Running 时记录创建信息；进入终态（Succeeded / Failed / Unknown）时记录结束信息
+- Pod 进入 Pending 即记录（`status=provisioning`，未调度时 `created_at` 取 Pod 创建时刻兜底）；进入 Running 时更新为 `status.startTime`；进入终态（Succeeded / Failed / Unknown）时记录结束信息
 - 运行中的 Pod 状态变更会实时更新（如 Pending → Running）
 - **arc-fed 联邦排队时间线**：Karmada CP collector（`ER_CROSS_ENRICH_ONLY` 模式）每
   `BINDING_SYNC_INTERVAL`（默认 60s）LIST 一次 `spec.schedulerName=arc-dispatcher` 的
@@ -22,7 +22,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
   ephemeralrunners 与 resourcebindings 的 `get/list` 权限，专用身份清单见
   [`rbac/karmada-cp-reader.yaml`](rbac/karmada-cp-reader.yaml)（SA
   `arc-history/pod-history-cp-reader`，已部署在 CP；凭据经 Vault 注入）
-- Pod 被删除但未经过正常终止流程时，标记为 `expired`
+- Pod 在 Running/Pending 状态被直接删除（未经过正常终止流程）时，标记为 `expired`
 - 多机 CI 场景下由 LWS / Volcano Job 等控制器创建的 worker pod，会自动关联到拉起它的 job pod，继承相同的 PR / 工作流信息（`extend_env_comments`）与 `source`。匹配优先级：① worker pod 的 `run-id` label 与 job 的 `workflow_run_id` 精确相等（sglang 多机 Volcano）；② vllm-ascend LWS 用 `BENCHMARK_JOB_NAME` 与 `job_display_name` 重建精确匹配；③ 都无则 fallback 到 token 匹配。多个精确命中时取 worker 之前最近创建的 job，无法唯一确定时保持 `unknown`
 - 默认跳过 `kube-system`、`kube-public`、`kube-node-lease`、`arc-history`、`arc-systems` 中的 Pod
 - 历史记录默认保留 30 天，超期自动清理
@@ -85,9 +85,9 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 | 值 | 含义 |
 |---|---|
-| `created` | 返回 `created_at` 在 `[start_time, end_time]` 内的记录 |
+| `created` | 返回 `created_at` 在 `[start_time, end_time]` 内的记录（含未调度的排队 Pending，其 `created_at` 为 Pod 创建时刻兜底；进入 Running 后改为 `startTime`，可能跨时间桶） |
 | `released` | 返回 `expires_at` 在 `[start_time, end_time]` 内的已终止记录 |
-| `overlap` | 返回生命周期与 `[start_time, end_time]` 有交集的记录 |
+| `overlap` | 返回占用区间与 `[start_time, end_time]` 有交集的已绑定节点记录（未调度的排队 Pending 不计入） |
 
 #### 响应示例
 
@@ -164,28 +164,29 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 | `name` | string | Pod 名称。GitHub Actions Runner Pod 以 `-workflow` 结尾，系统会自动关联 EphemeralRunner CRD 提取工作流信息 |
 | `cluster` | string | 集群标识（如 `gy006`、`hk-001`），由 collector 的 `CLUSTER_ID` 环境变量指定 |
 | `status` | string | Pod 生命周期状态，详见下方状态映射表 |
-| `created_at` | string (ISO 8601) | **容器开始运行的时间**（Pod 从 Pending 进入 Running 的时刻），非 Pod 对象创建时间。`match_mode=created` 依据此字段过滤 |
+| `created_at` | string (ISO 8601) | **容器开始运行的时间**（Pod 从 Pending 进入 Running 的时刻，`status.startTime`）；**未调度的 Pending** 无 `startTime` 时取 Pod 创建时刻兜底，进入 Running 后改回 `startTime`。`match_mode=created` 依据此字段过滤 |
 | `expires_at` | string (ISO 8601) | **容器终止的时间**，仅已终止的 Pod 有值，运行中的 Pod 为空。`match_mode=released` 依据此字段过滤 |
-| `ttl_seconds` | integer | 容器实际运行秒数（`expires_at - created_at`），仅已终止 Pod 计算，运行中 Pod 为 `0` |
-| `duration` | string | 格式化运行时长（如 `"2h30m"`、`"1d5h4m3s"`、`"30s"`）。已终止 Pod 基于 `ttl_seconds`；运行中 Pod 由 API 实时计算，每次查询可能不同 |
-| `wait_duration` | string | 从 Pod 创建到容器开始运行的等待时长（Pending 阶段耗时），反映调度和镜像拉取耗时，如 `"5s"`、`"2m10s"` |
+| `ttl_seconds` | integer | 已终止 Pod 的运行秒数（`expires_at - created_at`）；从未调度即被删（`expired`）为排队时长；运行中 Pod 为 `0`（存量历史行口径见 API.md） |
+| `duration` | string | 格式化时长（如 `"2h30m"`、`"1d5h4m3s"`、`"30s"`）。已终止 Pod 一般同 `ttl_seconds`（从未启动终态 `ttl_seconds=0`，`duration` 为创建到终止时长）；运行中/排队中 Pod 由 API 实时计算，每次查询可能不同 |
+| `wait_duration` | string | 从 Pod 创建到容器开始运行的等待时长（Pending 阶段耗时），如 `"5s"`、`"2m10s"`；未调度记录为 `""`，联邦记录覆盖为总等待（详见 API.md） |
 | `groups` | object | 以 namespace 为维度的分组，格式 `{"<namespace>": {"device_count": <容器数量>}}` |
 | `extend_env_comments` | object | 扩展信息，用于关联 CI 工作流数据，字段结构取决于 `source`（GitHub Actions / AtomGit / Buildkite），详见下方 |
 | `resource_summary` | object | Pod 资源请求摘要，取自容器 `resources.requests`（无则回退到 limits），详见下方 |
 | `node_ip` | string | Pod 所在节点 IP |
 | `npu_list` | array of string | Pod 使用的 NPU 物理卡号列表（如 `["0", "1"]`），从 Pod 注解 `huawei.com/AscendReal` 解析，无 NPU 时为空数组 |
+| `pending_duration` / `fed_*` | string | 纯 Pending 等待时长与 arc-fed 联邦排队时间线字段；完整口径、取值条件与边界见 [API.md](API.md) |
 
 ##### `status` 状态映射
 
 | K8s Pod Phase | API status | 含义 |
 |---|---|---|
-| `Pending` | `provisioning` | 等待调度或资源分配 |
+| `Pending` | `provisioning` | 等待调度、镜像拉取或资源分配 |
 | `Running` | `active` | 容器正在运行 |
 | `Succeeded` | `released` | 所有容器成功执行并退出 |
 | `Failed` | `rejected` | 至少一个容器以非零退出码退出 |
 | `Unknown` | `expired` | 无法获取状态（通常节点 NotReady） |
 
-> 运行中的 Pod 被直接删除（未正常终止）时，状态也会被标记为 `expired`。
+> 运行中或 Pending 的 Pod 被直接删除（未正常终止）时，状态也会被标记为 `expired`。
 
 ##### `extend_env_comments` 字段（GitHub Actions 工作流信息）
 
