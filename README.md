@@ -80,6 +80,8 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 | `name_prefix` | string | — | 按 Pod 名称前缀过滤 |
 | `cluster` | string | — | 按集群 ID 过滤 |
 | `source` | string | — | 按来源过滤，如 `source=buildkite`（取值 `github-action` / `atomgit-action` / `buildkite` / `unknown`），不传返回全部来源 |
+| `limit` | integer | `1000` | 每页返回条数，范围 `1 ~ 5000`，越界返回 400（强制分页，防大窗口全量拉取 OOM） |
+| `offset` | integer | `0` | 跳过的记录数，不能为负（第 N 页 offset = (N-1) × limit） |
 
 **`match_mode` 说明：**
 
@@ -94,6 +96,8 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 ```json
 {
   "count": 3,
+  "limit": 1000,
+  "offset": 0,
   "envs": [
     {
       "env_id": "08610abf-4ec8-4631-87c-731cfe6b0669",
@@ -142,7 +146,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 | HTTP 状态码 | 触发条件 |
 |---|---|
-| `400` | 缺少必填参数 / 时间格式非法 / `start_time > end_time` / `match_mode` 非法 |
+| `400` | 缺少必填参数 / 时间格式非法 / `start_time > end_time` / `match_mode` 非法 / `limit`/`offset` 非整数或越界 |
 | `404` | 请求路径不存在 |
 
 ---
@@ -153,7 +157,9 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `count` | integer | 返回的记录条数 |
+| `count` | integer | 本页返回的记录条数（非总匹配数；不返回 `total`，`count < limit` 即最后一页） |
+| `limit` | integer | 本次生效的每页条数（默认 1000，上限 5000） |
+| `offset` | integer | 本次生效的偏移量 |
 | `envs` | array | Pod 历史记录列表，按 `created_at` 降序（最新在前） |
 
 ##### `envs` 记录字段
@@ -244,7 +250,7 @@ K8s 集群 Pod 历史记录服务，对外提供符合 [resource-deploy-core](ht
 
 ### `GET /api/v1/envs/history/atomgit`
 
-仅返回 AtomGit CI（`source=atomgit-action`）拉起的 Pod，过滤参数与主路由一致，额外支持 `limit`（默认 1000，范围 1~5000）/ `offset` 分页。响应为 `count` / `limit` / `offset` / `envs`（不返回 `total`，以避免每次请求回表 COUNT 导致大区间变慢）。详见 [API.md](./API.md)。
+仅返回 AtomGit CI（`source=atomgit-action`）拉起的 Pod，过滤与分页参数（`limit` 默认 1000、范围 1~5000 / `offset`）与主路由一致，响应同样为 `count` / `limit` / `offset` / `envs`（不返回 `total`，以避免每次请求回表 COUNT 导致大区间变慢）。详见 [API.md](./API.md)。
 
 ### `GET /api/v1/envs/history/<cluster>`（远程集群代理）
 
