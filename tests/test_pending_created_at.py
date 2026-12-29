@@ -63,7 +63,7 @@ def test_running_pod_created_at_still_uses_start_time():
 def test_overlap_excludes_never_scheduled_pods():
     """overlap 是占用区间语义：未调度到节点（_node='')的 Pod 不得进入 overlap。"""
     where, _params = NS["_build_where"](T_WIN_S, T_WIN_E, match_mode="overlap")
-    assert "_node != ''" in where, where
+    assert "COALESCE(_node, '') != ''" in where, where
     assert "created_at != ''" in where, where
 
 
@@ -73,6 +73,33 @@ def test_created_mode_unchanged():
     assert "created_at >= %s" in where and "created_at <= %s" in where, where
     assert "_node" not in where, where
 
+
+def test_cleanup_skips_empty_created_at():
+    """清理不得误删 created_at='' 行（'' < cutoff 恒真；留给回填恢复）。"""
+    statements = []
+
+    class FakeCur:
+        rowcount = 0
+
+        def execute(self, sql, params=None):
+            statements.append((sql, params))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    conn = type("C", (), {
+        "cursor": lambda self: FakeCur(),
+        "commit": lambda self: None,
+    })()
+    NS["_get_conn"] = lambda: conn
+    NS["_put_conn"] = lambda c, error=False: None
+    NS["_cleanup_old_history"]()
+    dels = [sql for sql, _p in statements if "DELETE FROM pod_history" in sql]
+    assert len(dels) == 1, dels
+    assert "created_at != ''" in dels[0], dels[0]
 
 def test_backfill_pending_created_at_sql():
     """历史回填：created_at='' 的行用 _pod_created 兜底，幂等单条 UPDATE。"""

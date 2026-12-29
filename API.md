@@ -331,6 +331,8 @@ GET /api/v1/envs/remote-history?start_time=...&end_time=...[&cluster=xxx][&name_
   `wait_duration` 的原语义整体迁移至此
 - **计算：** `status.startTime - metadata.creationTimestamp`（即未覆盖前的
   `wait_duration`）
+- **未调度记录：** 未调度的排队记录（无 `status.startTime`）该字段为 `""`，
+  此时 `created_at` 为 Pod 创建时刻兜底；已排队时长看 `duration`
 - **用途：** 集群调度 / Pending 性能分析一律读此字段；联邦记录的
   `wait_duration` 已被总等待覆盖，勿再用于该场景
 

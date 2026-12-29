@@ -178,6 +178,22 @@ def test_attach_from_bindings():
     assert "fed_hold_duration" not in recs3[0]
     print("PASS: 排队中/坏时间戳的降级行为")
 
+    # 未调度/从未启动（wait_duration 为空）但 created_at 非空兜底：
+    # 不得用 created_at 算总排队，也不得覆盖 wait_duration（issue #82 回归）
+    recs4 = [{"name": "runner-abc-workflow", "_namespace": "arc-runners",
+              "created_at": "2026-12-03T02:19:00Z",
+              "_pod_created": "2026-12-03T02:19:00Z",
+              "wait_duration": ""}]
+    ns["_attach_from_bindings"](
+        recs4, {("arc-runners", "runner-abc"): {
+            "queued_since": "2026-12-03T02:00:00Z", "released_at": "",
+            "released_cluster": ""}})
+    r4 = recs4[0]
+    assert r4["fed_queue_since"] == "2026-12-03T02:00:00Z"
+    assert r4.get("fed_total_queue_duration", "") == ""
+    assert r4["wait_duration"] == ""
+    print("PASS: 未启动记录不计算 fed_total_queue_duration / 不覆盖 wait_duration")
+
 
 def test_sync_resource_bindings():
     ns = _load_server_ns()

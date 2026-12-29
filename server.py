@@ -1980,7 +1980,7 @@ def _cleanup_old_history():
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM pod_history WHERE created_at < %s",
+                "DELETE FROM pod_history WHERE created_at < %s AND created_at != ''",
                 (cutoff.isoformat(),),
             )
             deleted = cur.rowcount
@@ -3275,7 +3275,7 @@ def _build_where(start_time: datetime, end_time: datetime,
         # 占用区间从调度落节点开始：排除从未调度到节点的 Pod（_node 为空，issue #82
         # 后 pending 行 created_at 非空，不能再用 created_at != '' 表达未调度）；
         # 历史遗留 created_at='' 行也排除（'' 小于一切时间戳，会误过 <= end 判断）
-        conditions.append("_node != ''")
+        conditions.append("COALESCE(_node, '') != ''")
         conditions.append("created_at != ''")
         conditions.append("created_at <= %s")
         params.append(end_time.isoformat())
@@ -3383,7 +3383,12 @@ def _attach_from_bindings(records: list, bindings: dict) -> list:
         if r and p:
             rec["fed_propagation_duration"] = format_duration(
                 max(0, int((p - r).total_seconds())))
-        # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）
+        # 完整排队 = 容器开始运行 − 开始排队（created_at 即 status.startTime）。
+        # wait_duration 仅在已开始运行（creation_ts 与 start_time 都有）时非空，
+        # 用它作守卫：未调度/从未启动的记录 created_at 为 Pod 创建时刻兜底，
+        # 不能拿它当「容器开始运行」算总排队，否则会写错 wait_duration。
+        if not rec.get("wait_duration"):
+            continue
         s = parse_iso(rec.get("created_at") or "")
         if q and s:
             total = format_duration(max(0, int((s - q).total_seconds())))
