@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0
 ## [Unreleased]
 
 ### Added
+- 新增 sz-lab VPN 独立代理 `pod-history-szlab-vpn-proxy`（Deployment + Service + `vpn_proxy.py`：OpenVPN sidecar 与 TCP 转发 5443 → `10.0.254.194:6443` 同 Pod）：api-server/collector 通过代理 Service 访问 sz-lab，VPN `AUTH_FAILED` 时不再拖垮 api-server Pod readiness（仅 sz-lab 目标失败）；Vault `remoteszlab` kubeconfig 改为代理地址 + `tls-server-name` 后恢复 sz-lab target
 - 新增全集群远程 history 聚合接口 `GET /api/v1/envs/remote-history`：共享有界线程池并发查询 `REMOTE_HISTORY_TARGETS`（10 个 resource-api 集群），合并返回 `count`/`envs`/`has_more`/`limit`/`offset`/`failed_clusters`（`total` 仅当全部成功集群上报时输出），每条 env 追加 `cluster` 字段并按其稳定排序；单集群失败跳过并记入 `failed_clusters`，全部目标失败返回 502；`cluster` 参数可单查一个。聚合口径：`count`/`total` 为各集群总匹配数之和、`has_more` 任一真、`limit`/`offset` 各集群自自分页（跨集群统一翻页不可用）。单集群路由 `/api/v1/envs/history/<cluster>` 保留。
   - 目标集群（10）：hk-001 / gy-001 / gy-004 / gy-005 / cn12-001 / aiframework-hb3 / verl-hb3 / sh-001 / sz-lab / wlcb（保留旧名，存量 /history/wlcb 调用兼容），统一专用身份 `arc-system/pod-history-remote`（pods list + portforward + 仅 api-keys Secret 读），kubeconfig 经 vault 注入（key `remote<集群>`），api_key 按 caller `pod-history-reader` 选取；清单模板见 `rbac/pod-history-remote.yaml`
   - sz-lab 经 api-server 的 OpenVPN sidecar 接入（复用 `szlab-vpn-config`，同 sz-lab collector 模式；共用凭据需注意 VPN 服务端并发连接数限制）

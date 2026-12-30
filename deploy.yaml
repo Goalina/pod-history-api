@@ -258,6 +258,115 @@ spec:
                   path: token
 
 ---
+# ── sz-lab VPN 独立代理（api-server/collector 只连本 Service，VPN 故障不影响其他组件）─
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pod-history-szlab-vpn-proxy
+  namespace: arc-history
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pod-history-szlab-vpn-proxy
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: pod-history-szlab-vpn-proxy
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      imagePullSecrets:
+        - name: huawei-swr-image-pull-secret-model-gy
+      containers:
+        - name: vpn
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/openvpn-sidecar:1.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          volumeMounts:
+            - name: vpn-config
+              mountPath: /vpn
+              readOnly: true
+            - name: tun-device
+              mountPath: /dev/net/tun
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "256Mi"
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "ls /sys/class/net/tun0"]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "ls /sys/class/net/tun0"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 2
+        - name: proxy
+          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/pod-history-api:20261229-1621
+          imagePullPolicy: Always
+          command: ["python3", "/app/vpn_proxy.py"]
+          ports:
+            - name: proxy
+              containerPort: 5443
+          env:
+            - name: TARGET_HOST
+              value: "10.0.254.194"
+            - name: TARGET_PORT
+              value: "6443"
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+          readinessProbe:
+            tcpSocket:
+              port: 5443
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 5443
+            initialDelaySeconds: 10
+            periodSeconds: 30
+      volumes:
+        - name: vpn-config
+          secret:
+            secretName: szlab-vpn-config
+        - name: tun-device
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pod-history-szlab-vpn-proxy
+  namespace: arc-history
+spec:
+  selector:
+    app: pod-history-szlab-vpn-proxy
+  ports:
+    - name: https-proxy
+      port: 5443
+      targetPort: 5443
+
+---
 # ── Collector: gy006 (本集群) ──────────────────────────────
 apiVersion: apps/v1
 kind: Deployment
