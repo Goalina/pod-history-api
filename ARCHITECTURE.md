@@ -389,7 +389,7 @@ Key 命名:   <集群ID去掉连线和前缀>（如 gy001 / hk001 / szlab / karm
 - **并发与超时**：共享有界线程池 + 入口并发上限 `REMOTE_FANOUT_MAX_CONCURRENCY`（超限 503）；远程 K8s 调用 `REMOTE_K8S_TIMEOUT`、握手 `REMOTE_PF_HANDSHAKE_TIMEOUT`、隧道读写 `REMOTE_HISTORY_TIMEOUT`、整体 deadline `REMOTE_FANOUT_TIMEOUT`；portforward 握手用看门线程兜底，按目标设上限 `REMOTE_PF_MAX_WATCHDOG`（挂死线程占名额，超限仅该目标 fail-fast）
 - **聚合语义**：每条 env 追加 `cluster` 字段并按集群名稳定排序；`count`/`total` 为各集群总匹配数之和（`total` 仅全部成功集群都上报时输出）；`has_more` 任一真；`limit`/`offset` 透传各集群、各集群自自分页（跨集群统一翻页不可用）
 - **失败语义**：单集群失败跳过并记入 body `failed_clusters`（`<集群>:<短码>`，按集群名排序）；零成功且非纯 protected-skip 时返回 502；`access_token` 保护的目标在单查时校验（401）、全量时按 `protected-skip` 跳过；入口校验 `limit` 1~1000、`offset` ≥ 0
-- **部署**：api-server 注入全部目标的 kubeconfig（Vault key `remote<集群>`）；sz-lab 经 OpenVPN sidecar 接入（复用 `szlab-vpn-config`，同 sz-lab collector 模式，需注意服务端并发连接数限制）；目标端点必须从部署集群可达（部分集群走内网地址，详见运维交接文档）
+- **部署**：api-server 注入各目标的 kubeconfig（Vault key `remote<集群>`）；sz-lab 经独立 VPN 代理 Deployment/Service `pod-history-szlab-vpn-proxy` 接入（openvpn-sidecar + `vpn_proxy.py` TCP `5443 → 内网 apiserver`，kubeconfig 用代理地址 + `tls-server-name`），VPN 故障只影响 sz-lab 目标、不影响 api-server Pod readiness；`pod-history-collector-sz-lab` 仍自带 vpn sidecar；目标端点必须从部署集群可达（部分集群走内网地址，详见运维交接文档）
 
 ## 8. 已知限制与待办
 
