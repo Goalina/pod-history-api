@@ -191,12 +191,6 @@ spec:
           {{- with secret "internal/data/ascend/npu-exporter" -}}
           {{ .Data.data.remotesh001 }}
           {{- end }}
-        vault.hashicorp.com/agent-inject-perms-remoteszlab.yaml: "0400"
-        vault.hashicorp.com/agent-inject-secret-remoteszlab.yaml: internal/data/ascend/npu-exporter
-        vault.hashicorp.com/agent-inject-template-remoteszlab.yaml: |
-          {{- with secret "internal/data/ascend/npu-exporter" -}}
-          {{ .Data.data.remoteszlab }}
-          {{- end }}
         vault.hashicorp.com/agent-inject-perms-remotewlcb001.yaml: "0400"
         vault.hashicorp.com/agent-inject-secret-remotewlcb001.yaml: internal/data/ascend/npu-exporter
         vault.hashicorp.com/agent-inject-template-remotewlcb001.yaml: |
@@ -232,7 +226,7 @@ spec:
             - name: RETENTION_DAYS
               value: "30"
             - name: REMOTE_HISTORY_TARGETS
-              value: '{"hk-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotehk001.yaml"},"gy-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy001.yaml"},"gy-004":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy004.yaml"},"gy-005":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy005.yaml"},"cn12-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotecn12.yaml"},"aiframework-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteaifw.yaml"},"verl-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteverl.yaml"},"sh-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotesh001.yaml"},"sz-lab":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteszlab.yaml"},"wlcb":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotewlcb001.yaml"}}'
+              value: '{"hk-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotehk001.yaml"},"gy-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy001.yaml"},"gy-004":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy004.yaml"},"gy-005":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotegy005.yaml"},"cn12-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotecn12.yaml"},"aiframework-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteaifw.yaml"},"verl-hb3":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remoteverl.yaml"},"sh-001":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotesh001.yaml"},"wlcb":{"api_key_caller":"pod-history-reader","kubeconfig":"/vault/secrets/remotewlcb001.yaml"}}'
             - name: DATABASE_URL
               value: "postgresql://pod_history@pod-history-postgres:5432/pod_history"
           resources:
@@ -254,35 +248,6 @@ spec:
               port: 8080
             initialDelaySeconds: 15
             periodSeconds: 30
-        # ⚠️ 上线前运维必须确认 OpenVPN 服务端允许 duplicate-cn（同证书多客户端）：
-        # 本 sidecar 与 pod-history-collector-sz-lab 共享 szlab-vpn-config 证书，
-        # 若服务端不允许同 CN 多连接会互相踢下线（影响存量 collector 采集）。
-        # 未确认前不得 apply 本 Deployment。
-        - name: vpn
-          image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/openvpn-sidecar:1.0
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            capabilities:
-              add: ["NET_ADMIN"]
-          volumeMounts:
-            - name: vpn-config
-              mountPath: /vpn
-              readOnly: true
-            - name: tun-device
-              mountPath: /dev/net/tun
-          resources:
-            requests:
-              cpu: "50m"
-              memory: "64Mi"
-            limits:
-              cpu: "200m"
-              memory: "256Mi"   # 对齐 sz-lab collector 实测
-          livenessProbe:
-            exec:
-              command: ["sh", "-c", "ls /sys/class/net/tun0"]
-            initialDelaySeconds: 30
-            periodSeconds: 30
-            failureThreshold: 3
       volumes:
         - name: token-vol
           projected:
@@ -291,13 +256,6 @@ spec:
                   audience: api
                   expirationSeconds: 600
                   path: token
-        - name: vpn-config
-          secret:
-            secretName: szlab-vpn-config
-        - name: tun-device
-          hostPath:
-            path: /dev/net/tun
-            type: CharDevice
 
 ---
 # ── Collector: gy006 (本集群) ──────────────────────────────
